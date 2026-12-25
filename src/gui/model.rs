@@ -147,10 +147,7 @@ impl Card {
         let current = values(Sets {
             freq_offset: gpu.gpc_clock_vf_offset().ok(),
             mem_offset: gpu.mem_clock_vf_offset().ok(),
-            power_limit: gpu
-                .power_management_limit()
-                .or_else(|_| gpu.enforced_power_limit())
-                .ok(),
+            power_limit: gpu.power_management_limit().ok(),
             target_temp: get_acoustic_temperature(&gpu),
             ..Default::default()
         });
@@ -979,15 +976,43 @@ mod tests {
     }
 
     #[test]
+    fn save_keeps_acknowledged_power_when_only_its_readback_fails() {
+        let mut cards = [live_card(0)];
+        let power = Setting::Scalar(Scalar::PowerLimit);
+        cards[0].edit(POWER, 220000);
+        let result = reported_result(
+            0,
+            [WriteReport::Started(power), WriteReport::Applied(power)],
+        );
+        let mut readback = cards[0].current;
+        readback[POWER] = None;
+        cards[0]
+            .submission(None)
+            .0
+            .finish(&mut cards, Ok(result), Some(readback))
+            .unwrap();
+        assert_eq!(cards[0].current[POWER], Some(220000));
+        assert_eq!(cards[0].draft[POWER], Some(220000));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("startup.json");
+        cards[0].save(&path).unwrap();
+        let config: Config = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(config.sets[&0].power_limit, Some(220000));
+    }
+
+    #[test]
     fn interrupted_scalar_write_allows_explicit_restore_after_revert() {
         let mut cards = [live_card(0)];
         let power = Setting::Scalar(Scalar::PowerLimit);
         cards[0].edit(POWER, 220000);
         let result = reported_result(1, [WriteReport::Started(power)]);
+        let mut readback = cards[0].current;
+        readback[POWER] = None;
         assert!(cards[0]
             .submission(None)
             .0
-            .finish(&mut cards, Ok(result), None)
+            .finish(&mut cards, Ok(result), Some(readback))
             .is_err());
         cards[0].revert();
         assert!(cards[0].unverified(POWER));
@@ -1321,10 +1346,13 @@ mod tests {
         let mut startup = live_card(0);
         startup.draft[GPU_MIN..].copy_from_slice(&[Some(800), Some(2250), Some(2000), Some(8500)]);
         startup.draft[TEMP] = Some(75);
+        startup.draft[POWER] = Some(245000);
         assert_eq!(startup.save(&path).unwrap(), SaveOutcome::Saved);
         let mut fresh = live_card(0);
         fresh.current[TEMP] = None;
         fresh.draft[TEMP] = None;
+        fresh.current[POWER] = None;
+        fresh.draft[POWER] = None;
         fresh.draft[CORE] = Some(110);
         assert_eq!(fresh.save(&path).unwrap(), SaveOutcome::KeptExistingValues);
         let mut loaded = live_card(0);
