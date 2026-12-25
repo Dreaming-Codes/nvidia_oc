@@ -16,7 +16,7 @@ cargo run --features gui -- gui
 
 Run the desktop app as a regular user. If the app finds `pkexec` on your `PATH`, **Apply changes** and **Clear lock…** on a real GPU require PolicyKit authorization, even when you start the app from a terminal. If you cancel or PolicyKit denies the request, the app won’t retry with another helper.
 
-If your system uses `sudo` or `doas` for GPU changes, run [`nvidia_oc set`](#command-line-example) directly in a terminal. The CLI looks for `sudo`, then `doas`, then `pkexec` and uses the first one it finds. The desktop app lets the CLI choose only when it cannot find `pkexec`.
+For terminal authorization, use the [command-line example](#command-line-example). The CLI looks for `sudo`, then `doas`, then `pkexec`. It uses the first helper it finds and stops if that helper denies the request. The desktop app lets the CLI choose only when it cannot find `pkexec`.
 
 To explore the controls with two simulated GPUs and no hardware access, run
 `cargo run --features gui -- gui --demo`.
@@ -40,14 +40,20 @@ Driver support varies. A reported range does not guarantee stability. Make small
 
 If the CLI stops during an offset, power or temperature change and the driver cannot read it back, the app marks the value **Unverified**. After **Revert**, **Save** skips that setting while it remains unverified, keeping any existing profile value. Enter or load a value to include it again. For clocks, **Lock unverified** stays visible after **Revert**. Verify the GPU and either apply the desired range again or use **Clear lock…** after reverting the draft.
 
-The app stays open while Apply runs. If a session ends with a lock still active, reopen **Clock locks**, verify the GPU and choose **Clear lock…** beside the affected clock. This leaves pending edits unapplied. From the CLI, for GPU 0, run `nvidia_oc set --index 0 --reset-clock` for the core or `nvidia_oc set --index 0 --reset-mem-clock` for memory. Both interfaces clear the current lock, including one set by another app.
+The app stays open while Apply runs. If a session ends with a lock still active, reopen **Clock locks**, verify the GPU and choose **Clear lock…** beside the affected clock. This leaves pending edits unapplied. From the repository root, run `./target/debug/nvidia_oc set --index 0 --reset-clock` for GPU 0’s core or `./target/debug/nvidia_oc set --index 0 --reset-mem-clock` for its memory. Both interfaces clear the current lock, including one set by another app.
 
 ## Command-line example
 
-To set the overclock parameters for your NVIDIA GPU, use the following command:
+The examples use the default Cargo debug binary from the repository root. The desktop build above creates it, or you can run `cargo build` for the CLI alone. Check the GPU index and adjust the example values for your hardware before applying them.
 
 ```bash
-./nvidia_oc set --index 0 --power-limit 200000 --freq-offset 160 --mem-offset 850 --min-clock 0 --max-clock 2000
+./target/debug/nvidia_oc set --index 0 --power-limit 200000 --freq-offset 160 --mem-offset 850 --min-clock 0 --max-clock 2000
+```
+
+If your account uses `doas` and `sudo` is also installed, choose `doas` explicitly. For example, to clear GPU 0’s current core clock lock, run
+
+```bash
+doas ./target/debug/nvidia_oc set --index 0 --reset-clock
 ```
 
 ### P0-only offsets
@@ -57,7 +63,7 @@ Desktop offsets apply to all performance states. Use the CLI for P0-only profile
 Use `--p0-only` with `--freq-offset`, `--mem-offset`, or both to request offsets for P0, the highest performance state. The GPU can still switch between P-states.
 
 ```bash
-./nvidia_oc set --index 0 --p0-only --freq-offset 100
+./target/debug/nvidia_oc set --index 0 --p0-only --freq-offset 100
 ```
 
 The tool checks both requested offsets against the driver's P0 ranges before writing. After each write, it checks that NVML reports the requested P0 value and unchanged offsets in the other supported states. If a write or verification fails, the tool attempts to restore the P0 offsets it changed and reports any rollback failure. It never retries with a global offset.

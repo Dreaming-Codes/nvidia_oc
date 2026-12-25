@@ -39,7 +39,9 @@ enum Commands {
     #[command(
         after_help = "Run the GUI as a regular user. If pkexec is on PATH, changing GPU settings\n\
                       or clearing locks requires PolicyKit authorization even from a terminal.\n\
-                      The GUI does not retry denied requests. For sudo or doas, run 'nvidia_oc set'."
+                      The GUI does not retry denied requests. The CLI selects sudo before doas.\n\
+                      To choose doas explicitly, run 'doas nvidia_oc set ...' with the installed\n\
+                      CLI or 'doas ./target/debug/nvidia_oc set ...' from the repository root."
     )]
     Gui {
         /// Use simulated GPUs without accessing hardware
