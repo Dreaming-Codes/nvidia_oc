@@ -49,6 +49,7 @@ pub type Sample = [Option<u32>; 5];
 pub enum SaveOutcome {
     Saved,
     KeptExistingValues,
+    SkippedUnverified,
 }
 
 impl ClockDomain {
@@ -106,11 +107,10 @@ struct DemoProfile {
     demo: Config,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ScalarState {
-    Known,
-    Unverified,
-    Retry,
+#[derive(Clone, Copy, Default)]
+struct ScalarState {
+    edited: bool,
+    unverified: bool,
 }
 
 pub struct Card {
@@ -158,7 +158,7 @@ impl Card {
             current,
             draft: current,
             unconfirmed: HashSet::new(),
-            scalar_state: [ScalarState::Known; GPU_MIN],
+            scalar_state: [ScalarState::default(); GPU_MIN],
             ranges: [
                 offset(Clock::Graphics, (-500, 500)),
                 offset(Clock::Memory, (-2000, 2000)),
@@ -173,12 +173,11 @@ impl Card {
     }
 
     pub fn unverified(&self, i: usize) -> bool {
-        i < GPU_MIN && self.scalar_state[i] != ScalarState::Known
+        i < GPU_MIN && self.scalar_state[i].unverified
     }
 
     pub fn changed(&self, i: usize) -> bool {
-        self.current[i] != self.draft[i]
-            || (i < GPU_MIN && self.scalar_state[i] == ScalarState::Retry)
+        self.current[i] != self.draft[i] || (i < GPU_MIN && self.scalar_state[i].edited)
     }
 
     pub fn change_count(&self) -> usize {
@@ -187,17 +186,15 @@ impl Card {
 
     pub fn edit(&mut self, i: usize, value: i64) {
         self.draft[i] = Some(value);
-        if self.unverified(i) {
-            self.scalar_state[i] = ScalarState::Retry;
+        if i < GPU_MIN {
+            self.scalar_state[i].edited = true;
         }
     }
 
     pub fn revert(&mut self) {
         self.draft = self.current;
         for state in &mut self.scalar_state {
-            if *state == ScalarState::Retry {
-                *state = ScalarState::Unverified;
-            }
+            state.edited = false;
         }
     }
 
@@ -205,7 +202,17 @@ impl Card {
         self.draft[i].is_some() && self.ranges[i].0 < self.ranges[i].1
     }
 
-    pub fn validate(&self, draft: Values) -> Result<(), String> {
+    pub fn validate_draft(&self) -> Result<(), String> {
+        let mut edits = self.draft;
+        for (i, value) in edits.iter_mut().take(GPU_MIN).enumerate() {
+            if !self.changed(i) {
+                *value = None;
+            }
+        }
+        self.validate(edits)
+    }
+
+    fn validate(&self, draft: Values) -> Result<(), String> {
         self.validate_clocks(draft)?;
         for (i, value) in draft.into_iter().take(GPU_MIN).enumerate() {
             if let Some(n) = value {
@@ -235,7 +242,7 @@ impl Card {
     }
 
     fn validate_value(&self, i: usize, n: i64) -> Result<(), String> {
-        if Some(n) == self.current[i] {
+        if i >= GPU_MIN && Some(n) == self.current[i] {
             return Ok(());
         }
         let (lo, hi) = self.ranges[i];
@@ -287,7 +294,7 @@ impl Card {
     }
 
     pub fn save(&self, requested: &Path) -> Result<SaveOutcome, String> {
-        self.validate(self.draft)?;
+        self.validate_draft()?;
         let path = profile_destination(requested)?;
         let directory = path
             .parent()
@@ -299,6 +306,13 @@ impl Card {
             .map_err(|e| format!("Cannot lock profile directory. Try saving again. {e}"))?;
         let original = read_profile(&path)?;
         let mut v = self.draft;
+        let mut skipped_unverified = false;
+        for (value, state) in v.iter_mut().zip(self.scalar_state) {
+            if state.unverified && !state.edited {
+                *value = None;
+                skipped_unverified = true;
+            }
+        }
         let mut doc = match &original {
             Some((data, _)) => {
                 if let Some(existing) = self.profile_entry(data)? {
@@ -347,7 +361,9 @@ impl Card {
         parent
             .sync_all()
             .map_err(|e| format!("Profile replaced, but directory sync failed. {e}"))?;
-        Ok(if v == self.draft {
+        Ok(if skipped_unverified {
+            SaveOutcome::SkippedUnverified
+        } else if v == self.draft {
             SaveOutcome::Saved
         } else {
             SaveOutcome::KeptExistingValues
@@ -546,7 +562,10 @@ impl Submission {
                         (Change::Apply(draft), Setting::Scalar(field)) => {
                             let i = field as usize;
                             card.current[i] = draft[i];
-                            card.scalar_state[i] = ScalarState::Known;
+                            card.scalar_state[i].unverified = false;
+                            if card.draft[i] == draft[i] {
+                                card.scalar_state[i].edited = false;
+                            }
                         }
                     }
                 }
@@ -557,14 +576,18 @@ impl Submission {
             }
         }
         if let Change::Apply(draft) = self.change {
+            let same_draft = card.draft == draft;
             if success {
                 card.current = draft;
             }
             if let Some(readback) = readback {
                 for (i, measured) in readback.into_iter().take(GPU_MIN).enumerate() {
                     if measured.is_some() {
+                        if !card.changed(i) {
+                            card.draft[i] = measured;
+                        }
                         card.current[i] = measured;
-                        card.scalar_state[i] = ScalarState::Known;
+                        card.scalar_state[i].unverified = false;
                     }
                 }
                 pending.retain(|setting| match setting {
@@ -572,8 +595,8 @@ impl Submission {
                     Setting::Clock(_) => true,
                 });
             }
-            if success && pending.is_empty() && card.draft == draft {
-                card.draft = card.current;
+            if success && pending.is_empty() && same_draft {
+                card.revert();
             }
         }
         if !pending.is_empty() {
@@ -583,9 +606,7 @@ impl Submission {
                         card.unconfirmed.insert(domain);
                         card.current[domain.range()].fill(None);
                     }
-                    Setting::Scalar(field) => {
-                        card.scalar_state[field as usize] = ScalarState::Unverified
-                    }
+                    Setting::Scalar(field) => card.scalar_state[field as usize].unverified = true,
                 }
             }
             return Err("GPU change unconfirmed. Check unverified settings.".into());
@@ -657,7 +678,7 @@ pub fn demo_card(index: u32) -> Card {
         current,
         draft: current,
         unconfirmed: HashSet::new(),
-        scalar_state: [ScalarState::Known; GPU_MIN],
+        scalar_state: [ScalarState::default(); GPU_MIN],
         ranges: [
             (-500, 500),
             (-2000, 2000),
@@ -902,7 +923,7 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(card.current[MEMORY], Some(0));
-        card.validate(card.draft).unwrap();
+        card.validate_draft().unwrap();
         assert_eq!(parsed(&card).freq_offset, None);
         assert_eq!(parsed(&card).mem_offset, Some(200));
     }
@@ -999,6 +1020,118 @@ mod tests {
         cards[0].save(&path).unwrap();
         let config: Config = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(config.sets[&0].power_limit, Some(220000));
+    }
+
+    #[test]
+    fn explicitly_entered_cached_values_are_sent_until_applied_or_reverted() {
+        let mut cards = [live_card(0)];
+        for i in 0..GPU_MIN {
+            let value = cards[0].current[i].unwrap();
+            cards[0].edit(i, value);
+            assert_eq!(cards[0].change_count(), 1);
+            assert_eq!(values(parsed(&cards[0]))[i], Some(value));
+            cards[0].revert();
+            assert_eq!(cards[0].change_count(), 0);
+        }
+        cards[0].edit(POWER, 285000);
+        cards[0].edit(CORE, 75);
+        assert_eq!(
+            parsed(&cards[0]),
+            Sets {
+                power_limit: Some(285000),
+                freq_offset: Some(75),
+                ..Default::default()
+            }
+        );
+        let core = Setting::Scalar(Scalar::CoreOffset);
+        let power = Setting::Scalar(Scalar::PowerLimit);
+        let result = reported_result(
+            1,
+            [
+                WriteReport::Started(core),
+                WriteReport::Applied(core),
+                WriteReport::Started(power),
+                WriteReport::Rejected(power),
+            ],
+        );
+        let readback = cards[0].draft;
+        assert!(cards[0]
+            .submission(None)
+            .0
+            .finish(&mut cards, Ok(result), Some(readback))
+            .is_err());
+        assert_eq!(
+            parsed(&cards[0]),
+            Sets {
+                power_limit: Some(285000),
+                ..Default::default()
+            }
+        );
+        let result = reported_result(
+            0,
+            [WriteReport::Started(power), WriteReport::Applied(power)],
+        );
+        cards[0]
+            .submission(None)
+            .0
+            .finish(&mut cards, Ok(result), None)
+            .unwrap();
+        assert_eq!(cards[0].change_count(), 0);
+    }
+
+    #[test]
+    fn loaded_values_matching_the_display_still_require_a_writable_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("startup.json");
+        fs::write(&path, r#"{"sets":{"0":{"powerLimit":285000}}}"#).unwrap();
+        let mut card = live_card(0);
+        card.load(&path).unwrap();
+        assert_eq!(parsed(&card).power_limit, Some(285000));
+        card.ranges[POWER] = (0, 0);
+        assert!(card.validate_draft().is_err());
+        card.revert();
+        card.edit(CORE, 25);
+        card.validate_draft().unwrap();
+        assert!(card.load(&path).is_err());
+        assert_eq!(parsed(&card).freq_offset, Some(25));
+        assert_eq!(parsed(&card).power_limit, None);
+    }
+
+    #[test]
+    fn reverted_unverified_power_is_omitted_until_explicitly_chosen() {
+        let mut cards = [live_card(0)];
+        let power = Setting::Scalar(Scalar::PowerLimit);
+        cards[0].edit(POWER, 220000);
+        let result = reported_result(1, [WriteReport::Started(power)]);
+        assert!(cards[0]
+            .submission(None)
+            .0
+            .finish(&mut cards, Ok(result), None)
+            .is_err());
+        cards[0].revert();
+        cards[0].edit(CORE, 75);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("startup.json");
+        let saved = || {
+            let config: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            config.sets[&0]
+        };
+        assert_eq!(
+            cards[0].save(&path).unwrap(),
+            SaveOutcome::SkippedUnverified
+        );
+        assert_eq!(saved().power_limit, None);
+        assert_eq!(saved().freq_offset, Some(75));
+        fs::write(&path, r#"{"sets":{"0":{"powerLimit":245000}}}"#).unwrap();
+        assert_eq!(
+            cards[0].save(&path).unwrap(),
+            SaveOutcome::SkippedUnverified
+        );
+        assert_eq!(saved().power_limit, Some(245000));
+        assert_eq!(saved().freq_offset, Some(75));
+        cards[0].edit(POWER, 285000);
+        assert_eq!(cards[0].save(&path).unwrap(), SaveOutcome::Saved);
+        assert_eq!(saved().power_limit, Some(285000));
     }
 
     #[test]

@@ -300,6 +300,7 @@ impl Tuner {
                 SaveOutcome::KeptExistingValues => {
                     "Saved. Kept settings missing from the draft.".into()
                 }
+                SaveOutcome::SkippedUnverified => "Saved. Skipped unverified values.".into(),
             })
         } else {
             card.load(&path).map(|_| format!("Loaded {name}"))
@@ -317,7 +318,7 @@ impl Tuner {
         if card.change_count() == 0 {
             return;
         }
-        if let Err(e) = card.validate(card.draft) {
+        if let Err(e) = card.validate_draft() {
             self.report(Err(e));
         } else if let Some(domains) = card.reset_domains() {
             self.confirm_reset(Reset::Pending(domains), window, cx);
@@ -347,6 +348,7 @@ impl Tuner {
                 self.report(Ok("Lock cleared in demo mode".into()));
             } else {
                 card.current = card.draft;
+                card.revert();
                 self.report(Ok("Applied in demo mode".into()));
             }
             return;
