@@ -1,10 +1,6 @@
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Generator, Shell};
-use nvml_wrapper::{
-    enum_wrappers::device::{Clock, PerformanceState},
-    error::NvmlError,
-    Device, Nvml,
-};
+use nvml_wrapper::{error::NvmlError, Device, Nvml};
 use nvml_wrapper_sys::bindings::{
     nvmlDevice_t, nvmlReturn_enum_NVML_SUCCESS,
     nvmlTemperatureThresholds_enum_NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_CURR,
@@ -13,6 +9,8 @@ use nvml_wrapper_sys::bindings::{
 };
 use serde::Deserialize;
 use std::{collections::HashMap, io};
+
+mod p0;
 
 #[derive(Parser, Debug)]
 #[command(version, about)]
@@ -50,7 +48,7 @@ enum Commands {
 }
 
 #[derive(Args, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[group(required = true, multiple = true)]
 struct Sets {
     /// GPU frequency offset
@@ -59,7 +57,8 @@ struct Sets {
     /// GPU memory frequency offset
     #[arg(long, allow_hyphen_values = true)]
     mem_offset: Option<i32>,
-    /// Apply core and memory offsets only to P-state 0. Cannot be combined with GPU-wide settings.
+    /// Request core and memory offsets only in P-state 0 and verify driver readback.
+    /// Cannot be combined with GPU-wide settings.
     #[arg(long)]
     #[serde(default)]
     p0_only: bool,
@@ -110,16 +109,8 @@ impl Sets {
 
     fn apply(&self, device: &mut Device) {
         if self.p0_only {
-            if let Some(offset) = self.freq_offset {
-                device
-                    .set_clock_offset(Clock::Graphics, PerformanceState::Zero, offset)
-                    .expect("Failed to set P0 GPU frequency offset");
-            }
-            if let Some(offset) = self.mem_offset {
-                device
-                    .set_clock_offset(Clock::Memory, PerformanceState::Zero, offset)
-                    .expect("Failed to set P0 GPU memory frequency offset");
-            }
+            p0::apply(device, self.freq_offset, self.mem_offset)
+                .unwrap_or_else(|error| panic!("Failed to apply P0 offsets: {error}"));
             return;
         }
 
@@ -194,6 +185,7 @@ impl Sets {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Config {
     sets: HashMap<u32, Sets>,
 }
@@ -467,6 +459,16 @@ mod tests {
             assert!(sets.validate().is_err());
             assert!(parse_sets(args).validate().is_ok());
         }
+    }
+
+    #[test]
+    fn misspelled_p0_flag_cannot_apply_global_offsets() {
+        for key in ["p0_only", "p0only"] {
+            let config = serde_json::json!({"sets": {"0": {"freqOffset": 100, key: true}}});
+            assert!(serde_json::from_value::<Config>(config).is_err());
+        }
+        let misplaced = r#"{"p0Only":true,"sets":{"0":{"freqOffset":100}}}"#;
+        assert!(serde_json::from_str::<Config>(misplaced).is_err());
     }
 
     #[test]
