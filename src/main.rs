@@ -44,6 +44,9 @@ enum Commands {
         #[arg(short, long)]
         index: u32,
 
+        #[arg(long, hide = true)]
+        report_clocks: bool,
+
         #[command(flatten)]
         sets: Sets,
     },
@@ -59,6 +62,12 @@ enum Commands {
         #[arg(value_enum)]
         shell: Shell,
     },
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+enum ClockDomain {
+    Core,
+    Memory,
 }
 
 #[derive(Args, Debug, Deserialize, serde::Serialize, Default, Clone, Copy, PartialEq, Eq)]
@@ -96,11 +105,11 @@ struct Sets {
     /// "target temperature" feature.
     #[arg(short, long)]
     target_temp: Option<u32>,
-    /// Release the GPU clock lock
+    /// Clear the current GPU clock lock, including one set by another application
     #[arg(long, conflicts_with = "min_clock")]
     #[serde(skip)]
     reset_clock: bool,
-    /// Release the memory clock lock
+    /// Clear the current memory clock lock, including one set by another application
     #[arg(long, conflicts_with = "min_mem_clock")]
     #[serde(skip)]
     reset_mem_clock: bool,
@@ -131,7 +140,7 @@ impl Sets {
         Ok(())
     }
 
-    fn apply(&self, device: &mut Device) {
+    fn apply(&self, device: &mut Device, mut clock_applied: impl FnMut(ClockDomain)) {
         if self.p0_only {
             p0::apply(device, self.freq_offset, self.mem_offset)
                 .unwrap_or_else(|error| panic!("Failed to apply P0 offsets: {error}"));
@@ -183,6 +192,7 @@ impl Sets {
                     },
                 )
                 .expect("Failed to set GPU min and max clocks");
+            clock_applied(ClockDomain::Core);
         }
 
         if let (Some(min_mem_clock), Some(max_mem_clock)) = (self.min_mem_clock, self.max_mem_clock)
@@ -190,17 +200,20 @@ impl Sets {
             device
                 .set_mem_locked_clocks(min_mem_clock, max_mem_clock)
                 .expect("Failed to set GPU min and max memory clocks");
+            clock_applied(ClockDomain::Memory);
         }
 
         if self.reset_clock {
             device
                 .reset_gpu_locked_clocks()
                 .expect("Failed to release GPU clocks");
+            clock_applied(ClockDomain::Core);
         }
         if self.reset_mem_clock {
             device
                 .reset_mem_locked_clocks()
                 .expect("Failed to release memory clocks");
+            clock_applied(ClockDomain::Memory);
         }
         if let Some(target_temp) = self.target_temp {
             if let Err(e) = set_acoustic_temperature(device, target_temp) {
@@ -230,7 +243,11 @@ fn main() {
     match &cli.command {
         #[cfg(feature = "gui")]
         Some(Commands::Gui { demo }) => gui::run(*demo, cli.file),
-        Some(Commands::Set { index, sets }) => {
+        Some(Commands::Set {
+            index,
+            sets,
+            report_clocks,
+        }) => {
             if let Err(message) = sets.validate() {
                 clap::Error::raw(
                     clap::error::ErrorKind::ArgumentConflict,
@@ -249,8 +266,14 @@ fn main() {
 
             let mut device = nvml.device_by_index(*index).expect("Failed to get GPU");
 
-            sets.apply(&mut device);
-            println!("Successfully set GPU parameters.");
+            sets.apply(&mut device, |domain| {
+                if *report_clocks {
+                    println!("{}", serde_json::to_string(&domain).unwrap());
+                }
+            });
+            if !report_clocks {
+                println!("Successfully set GPU parameters.");
+            }
         }
         Some(Commands::Get { index }) => {
             let nvml = Nvml::init().expect("Failed to initialize NVML");
@@ -318,7 +341,7 @@ fn main() {
 
             for (index, sets) in config.sets {
                 let mut device = nvml.device_by_index(index).expect("Failed to get GPU");
-                sets.apply(&mut device);
+                sets.apply(&mut device, |_| {});
             }
             println!("Successfully set GPU parameters.");
         }

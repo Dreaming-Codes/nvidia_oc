@@ -2,8 +2,8 @@
 
 pkgs.mkShell {
   nativeBuildInputs = [ pkgs.pkg-config ];
-  buildInputs = with pkgs; [ libxcb libxkbcommon wayland ];
+  buildInputs = with pkgs; [ fontconfig libxcb libxkbcommon wayland ];
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [
-    libxcb libxkbcommon wayland vulkan-loader
+    fontconfig libxcb libxkbcommon wayland vulkan-loader
   ]) + ":/run/opengl-driver/lib";
 }

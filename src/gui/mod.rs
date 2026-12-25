@@ -6,8 +6,8 @@ use theme::{Palette, Theme};
 
 use gpui::{
     div, prelude::*, px, relative, rgb, size, App, Bounds, Context, Div, FocusHandle, FontWeight,
-    MouseButton, PathPromptOptions, Pixels, QuitMode, Stateful, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    MouseButton, PathPromptOptions, Pixels, PromptButton, PromptLevel, QuitMode, Stateful,
+    TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use instruments::{dial, icon, logo, trace};
 use model::*;
@@ -174,6 +174,9 @@ impl Tuner {
     }
 
     fn select(&mut self, i: usize) {
+        if self.busy {
+            return;
+        }
         self.selected = i;
         self.menu = false;
         self.input = None;
@@ -212,6 +215,7 @@ impl Tuner {
             cx.notify();
             return;
         }
+        self.menu = false;
         self.busy = true;
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -266,11 +270,12 @@ impl Tuner {
         }));
     }
 
-    fn apply(&mut self, cx: &mut Context<Self>) {
+    fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         self.commit_input();
+        self.menu = false;
         let card = &mut self.cards[self.selected];
         if card.draft == card.current {
             return;
@@ -281,30 +286,43 @@ impl Tuner {
             card.current = card.draft;
             self.report(Ok("Applied in demo mode".into()));
         } else {
+            let submission = Submission {
+                index: card.index,
+                draft: card.draft,
+            };
+            let args = card.args();
+            let confirmation = card.reset_domains().map(|domains| {
+                window.prompt(
+                    PromptLevel::Warning,
+                    &format!("Clear GPU {}’s current {domains}?", card.index),
+                    Some("This clears the current lock even if another app set it. Other pending changes will also be applied."),
+                    &[PromptButton::cancel("Cancel"), PromptButton::ok("Clear and apply")],
+                    cx,
+                )
+            });
             self.busy = true;
             self.report(Ok("Applying changes…".into()));
-            let args = self.cards[self.selected].args();
-            let task = cx.background_spawn(async move { model::apply(args) });
             cx.spawn(async move |this, cx| {
-                let result = task.await;
+                if let Some(answer) = confirmation {
+                    if !matches!(answer.await, Ok(1)) {
+                        let _ = this.update(cx, |this, cx| {
+                            this.busy = false;
+                            this.status.clear();
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+                let result = cx.background_spawn(async move { model::apply(args) }).await;
                 let _ = this.update(cx, |this, cx| {
                     this.busy = false;
-                    let card = &mut this.cards[this.selected];
-                    if result.is_ok() {
-                        card.current = card.draft;
-                    }
-                    if let Some(gpu) = this
+                    let readback = this
                         .nvml
                         .as_ref()
-                        .and_then(|n| n.device_by_index(card.index).ok())
-                    {
-                        let read = Card::read(card.index, gpu);
-                        card.current[..GPU_MIN].copy_from_slice(&read.current[..GPU_MIN]);
-                        if result.is_ok() {
-                            card.draft = card.current;
-                        }
-                    }
-                    this.report(result.map(|_| "Changes applied".into()));
+                        .and_then(|n| n.device_by_index(submission.index).ok())
+                        .map(|gpu| Card::read(submission.index, gpu).current);
+                    let status = submission.finish(&mut this.cards, result, readback);
+                    this.report(status);
                     cx.notify();
                 });
             })
@@ -469,7 +487,7 @@ impl Tuner {
                             .flex_1()
                             .truncate(),
                     )
-                    .when(self.cards.len() > 1, |d| {
+                    .when(self.cards.len() > 1 && !self.busy, |d| {
                         d.cursor_pointer()
                             .tab_index(0)
                             .hover(|d| d.bg(rgb(0x2d5159)))
@@ -480,7 +498,7 @@ impl Tuner {
                             }))
                             .child(icon("down", SUBTLE))
                     })
-                    .when(self.menu, |d| {
+                    .when(self.menu && !self.busy, |d| {
                         d.child(gpui::deferred(
                             div()
                                 .absolute()
@@ -848,7 +866,7 @@ impl Tuner {
                                 if enabled {
                                     "Lock range"
                                 } else if card.current[i].is_some() {
-                                    "Release lock"
+                                    "Clear current lock"
                                 } else {
                                     "No lock requested"
                                 },
@@ -968,7 +986,7 @@ impl Tuner {
                         d.opacity(0.7).cursor_default().tab_stop(false)
                     })
                     .when(changed, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| this.apply(cx)))
+                        d.on_click(cx.listener(|this, _, window, cx| this.apply(window, cx)))
                     }),
             )
     }

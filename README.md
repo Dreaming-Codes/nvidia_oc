@@ -20,11 +20,11 @@ To explore the controls with two simulated GPUs and no hardware access, run
 - Use the moon or sun in the toolbar to switch themes. The app starts with your desktop appearance and saves your choice separately from GPU profiles in `$XDG_CONFIG_HOME/nvidia_oc/theme` (by default `~/.config/nvidia_oc/theme`).
 - Select a GPU to see its temperature, clocks, power draw and load. Each GPU keeps its own draft.
 - Drag a slider or click its value and type a number. Press Enter to accept, Escape to cancel or use the arrow keys for fine adjustments. Power is shown in watts and stored in milliwatts.
-- **Clock locks** sets a minimum and maximum for the core and memory independently. NVML does not report existing lock ranges. The switches track locks requested in this session. Turn off an applied switch and apply again to release that lock.
+- **Clock locks** sets a minimum and maximum for the core and memory independently. NVML does not report existing lock ranges. The switches track locks requested in this session. Turning off an applied switch and applying again clears the GPU’s current lock for that clock, even if another app has replaced it. The app asks for confirmation before clearing a hardware lock.
 - **Revert** discards pending edits. **Apply changes** runs the CLI for the selected GPU and requests authorization through PolicyKit when available. Start the app from a terminal if you use sudo or doas instead. Keep the desktop app unprivileged.
 - **Save** writes the draft to a JSON profile and preserves other GPU entries. **Load** stages the selected GPU's settings for review. To use one file without a desktop file picker, run `cargo run --features gui -- --file ./profile.json gui`.
 
-Driver support varies. A reported range does not guarantee stability. Make small changes and check the result. NVML applies settings in sequence, so a failed operation can leave earlier changes in place.
+Driver support varies. A reported range does not guarantee stability. Make small changes and check the result. NVML applies settings in sequence, so a failed operation can leave earlier changes in place. After a partial failure, **Revert** discards the remaining edits and keeps successful clock changes visible. You can then clear those locks separately.
 
 ## Command-line example
 

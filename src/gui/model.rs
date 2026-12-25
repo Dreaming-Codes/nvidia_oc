@@ -1,9 +1,13 @@
-use crate::{get_acoustic_temperature, get_acoustic_temperature_range, Config, Sets};
+use crate::{get_acoustic_temperature, get_acoustic_temperature_range, ClockDomain, Config, Sets};
 use nvml_wrapper::{
     enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor},
     Device, Nvml,
 };
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
 
 pub const CORE: usize = 0;
 pub const MEMORY: usize = 1;
@@ -198,13 +202,20 @@ impl Card {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         self.validate(self.draft)?;
-        let mut doc = match fs::read(path) {
-            Ok(data) => {
-                self.profile_entry(&data)?;
-                serde_json::from_slice(&data).map_err(|e| e.to_string())?
+        let directory = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let lock = fs::File::open(directory).map_err(|e| e.to_string())?;
+        lock.try_lock()
+            .map_err(|e| format!("Cannot lock profile directory. Try saving again. {e}"))?;
+        let original = read_profile(path)?;
+        let mut doc = match &original {
+            Some(data) => {
+                self.profile_entry(data)?;
+                serde_json::from_slice(data).map_err(|e| e.to_string())?
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({"sets":{}}),
-            Err(e) => return Err(e.to_string()),
+            None => serde_json::json!({"sets":{}}),
         };
         let v = self.draft;
         let sets = Sets {
@@ -221,15 +232,32 @@ impl Card {
         let mut entry = serde_json::to_value(sets).map_err(|e| e.to_string())?;
         entry.as_object_mut().unwrap().retain(|_, v| !v.is_null());
         doc["sets"][self.index.to_string()] = entry;
-        let directory = path.parent().unwrap_or_else(|| Path::new("."));
         let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut file, &doc).map_err(|e| e.to_string())?;
+        if read_profile(path)? != original {
+            return Err("The profile changed during save. Reload it and try again.".into());
+        }
         file.persist(path).map_err(|e| e.error.to_string())?;
         Ok(())
     }
 
+    pub fn reset_domains(&self) -> Option<&'static str> {
+        let clears = |i: usize| self.current[i].is_some() && self.draft[i].is_none();
+        match (clears(GPU_MIN), clears(MEM_MIN)) {
+            (true, true) => Some("core and memory clock locks"),
+            (true, false) => Some("core clock lock"),
+            (false, true) => Some("memory clock lock"),
+            (false, false) => None,
+        }
+    }
+
     pub fn args(&self) -> Vec<String> {
-        let mut args = vec!["set".into(), "--index".into(), self.index.to_string()];
+        let mut args = vec![
+            "set".into(),
+            "--index".into(),
+            self.index.to_string(),
+            "--report-clocks".into(),
+        ];
         for (i, flag) in FLAGS.iter().take(GPU_MIN).enumerate() {
             if self.current[i] != self.draft[i] {
                 if let Some(value) = self.draft[i] {
@@ -257,7 +285,64 @@ impl Card {
     }
 }
 
-pub fn apply(args: Vec<String>) -> Result<(), String> {
+fn read_profile(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub struct Submission {
+    pub index: u32,
+    pub draft: Values,
+}
+
+impl Submission {
+    pub fn finish(
+        self,
+        cards: &mut [Card],
+        result: Result<Output, String>,
+        readback: Option<Values>,
+    ) -> Result<String, String> {
+        let output = result?;
+        let card = cards
+            .iter_mut()
+            .find(|c| c.index == self.index)
+            .ok_or_else(|| format!("GPU {} is no longer available.", self.index))?;
+        let success = output.status.success();
+        if success {
+            card.current = self.draft;
+        } else {
+            for line in output.stdout.split(|byte| *byte == b'\n') {
+                let i = match serde_json::from_slice::<ClockDomain>(line) {
+                    Ok(ClockDomain::Core) => GPU_MIN,
+                    Ok(ClockDomain::Memory) => MEM_MIN,
+                    Err(_) => continue,
+                };
+                card.current[i..=i + 1].copy_from_slice(&self.draft[i..=i + 1]);
+            }
+        }
+        if let Some(readback) = readback {
+            card.current[..GPU_MIN].copy_from_slice(&readback[..GPU_MIN]);
+        }
+        if success {
+            if card.draft == self.draft {
+                card.draft = card.current;
+            }
+            return Ok("Changes applied".into());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(stderr
+            .lines()
+            .find(|line| line.starts_with("Failed"))
+            .or_else(|| stderr.lines().find(|l| !l.is_empty()))
+            .unwrap_or("Authorization cancelled.")
+            .to_string())
+    }
+}
+
+pub fn apply(args: Vec<String>) -> Result<Output, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = if !sudo2::running_as_root() && which::which("pkexec").is_ok() {
         let mut cmd = Command::new("pkexec");
@@ -266,17 +351,7 @@ pub fn apply(args: Vec<String>) -> Result<(), String> {
     } else {
         Command::new(exe)
     };
-    let result = cmd.args(args).output().map_err(|e| e.to_string())?;
-    if result.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    Err(stderr
-        .lines()
-        .find(|line| line.starts_with("Failed"))
-        .or_else(|| stderr.lines().find(|l| !l.is_empty()))
-        .unwrap_or("Authorization cancelled.")
-        .to_string())
+    cmd.args(args).output().map_err(|e| e.to_string())
 }
 
 pub fn sample(nvml: &Nvml, index: u32) -> Sample {
@@ -366,11 +441,130 @@ mod tests {
 
     fn parsed(card: &Card) -> Sets {
         let args = std::iter::once("nvidia_oc".to_owned()).chain(card.args());
-        let Some(Commands::Set { index, sets }) = Cli::try_parse_from(args).unwrap().command else {
+        let Some(Commands::Set {
+            index,
+            sets,
+            report_clocks,
+        }) = Cli::try_parse_from(args).unwrap().command
+        else {
             panic!()
         };
         assert_eq!(index, card.index);
+        assert!(report_clocks);
         sets
+    }
+
+    fn child_result(code: i32, completed: &[ClockDomain]) -> Output {
+        use std::os::unix::process::ExitStatusExt;
+        let mut stdout = Vec::new();
+        for domain in completed {
+            serde_json::to_writer(&mut stdout, domain).unwrap();
+            stdout.push(b'\n');
+        }
+        Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout,
+            stderr: b"Failed to apply a later setting".to_vec(),
+        }
+    }
+
+    #[test]
+    fn completion_uses_submitted_gpu_and_snapshot() {
+        let mut cards = [demo_card(0), demo_card(1)];
+        cards[0].draft[MEMORY] = Some(350);
+        cards[1].draft[GPU_MIN..=GPU_MIN + 1].copy_from_slice(&[Some(800), Some(2200)]);
+        let submission = Submission {
+            index: cards[1].index,
+            draft: cards[1].draft,
+        };
+        let mut readback = cards[1].current;
+        readback[POWER] = Some(180000);
+        cards[1].draft[GPU_MIN] = Some(900);
+        cards.swap(0, 1);
+        submission
+            .finish(
+                &mut cards,
+                Ok(child_result(0, &[ClockDomain::Core])),
+                Some(readback),
+            )
+            .unwrap();
+        assert_eq!(cards[0].current[GPU_MIN], Some(800));
+        assert_eq!(cards[0].current[POWER], Some(180000));
+        assert_eq!(cards[0].draft[GPU_MIN], Some(900));
+        assert_eq!(cards[1].current, demo_card(0).current);
+        assert_eq!(cards[1].draft[MEMORY], Some(350));
+    }
+
+    #[test]
+    fn failed_memory_lock_leaves_successful_core_lock_releasable() {
+        let mut cards = [demo_card(0)];
+        cards[0].draft[GPU_MIN..].copy_from_slice(&[Some(900), Some(2200), Some(2000), Some(8500)]);
+        let submission = Submission {
+            index: 0,
+            draft: cards[0].draft,
+        };
+        let result = child_result(1, &[ClockDomain::Core]);
+        let readback = cards[0].current;
+        assert!(submission
+            .finish(&mut cards, Ok(result), Some(readback))
+            .is_err());
+        let card = &mut cards[0];
+        assert_eq!(card.current[GPU_MIN..], [Some(900), Some(2200), None, None]);
+        assert_eq!(parsed(card).min_mem_clock, Some(2000));
+        assert_eq!(parsed(card).min_clock, None);
+        card.draft = card.current;
+        card.draft[GPU_MIN..=GPU_MIN + 1].fill(None);
+        assert_eq!(card.reset_domains(), Some("core clock lock"));
+        assert_eq!(
+            parsed(card),
+            Sets {
+                reset_clock: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn clock_resets_survive_a_later_temperature_failure() {
+        let mut cards = [demo_card(0)];
+        cards[0].current[GPU_MIN..].copy_from_slice(&[
+            Some(900),
+            Some(2200),
+            Some(2000),
+            Some(8500),
+        ]);
+        cards[0].draft[TEMP] = Some(76);
+        let submission = Submission {
+            index: 0,
+            draft: cards[0].draft,
+        };
+        let result = child_result(1, &[ClockDomain::Core, ClockDomain::Memory]);
+        assert!(submission.finish(&mut cards, Ok(result), None).is_err());
+        assert_eq!(cards[0].current, demo_card(0).current);
+        assert_eq!(
+            parsed(&cards[0]),
+            Sets {
+                target_temp: Some(76),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn competing_save_preserves_the_first_writers_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        let lock = fs::File::open(dir.path()).unwrap();
+        lock.lock().unwrap();
+        let card = demo_card(1);
+        assert!(card.save(&path).is_err());
+        assert!(!path.exists());
+        fs::write(&path, r#"{"sets":{"0":{"freqOffset":125}}}"#).unwrap();
+        drop(lock);
+        card.save(&path).unwrap();
+        let config: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(config.sets[&0].freq_offset, Some(125));
+        assert_eq!(config.sets[&1].power_limit, Some(200000));
     }
 
     #[test]
