@@ -3348,6 +3348,7 @@ dependencies = [
  "clap_complete",
  "gpui",
  "gpui_platform",
+ "libc",
  "nvml-wrapper",
  "nvml-wrapper-sys",
  "rustix",

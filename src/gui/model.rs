@@ -6,13 +6,18 @@ use nvml_wrapper::{
     enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor},
     Device, Nvml,
 };
+use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 use std::{
     collections::HashSet,
     fs,
     io::{self, Read},
-    os::unix::fs::{fchown, MetadataExt, PermissionsExt},
+    os::{
+        fd::OwnedFd,
+        unix::fs::{fchown, MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, ExitStatus, Output, Stdio},
+    sync::{Arc, OnceLock},
 };
 
 pub const CORE: usize = Scalar::CoreOffset as usize;
@@ -640,36 +645,115 @@ fn apply_command(
     exe: &Path,
     auth: Option<AuthHelper>,
     root: bool,
-    pkexec_available: bool,
-) -> Command {
+    available: impl Fn(&str) -> bool,
+) -> Result<Command, String> {
     if root {
-        return Command::new(exe);
+        return Ok(Command::new(exe));
     }
-    let helper = match auth.or(pkexec_available.then_some(AuthHelper::Pkexec)) {
+    let helper = match auth {
         Some(AuthHelper::Pkexec) => "pkexec",
         Some(AuthHelper::Sudo) => "sudo",
         Some(AuthHelper::Doas) => "doas",
-        None => return Command::new(exe),
+        None => ["pkexec", "sudo", "doas"]
+            .into_iter()
+            .find(|name| available(name))
+            .ok_or("Install pkexec, sudo or doas to apply changes.")?,
     };
     let mut command = Command::new(helper);
     command.arg(exe).stdin(Stdio::inherit());
-    command
+    Ok(command)
 }
 
-pub fn apply(args: Vec<String>, auth: Option<AuthHelper>) -> Result<Output, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut command = apply_command(
-        &exe,
-        auth,
-        sudo2::running_as_root(),
-        which::which("pkexec").is_ok(),
-    );
-    command.args(args).output().map_err(|e| {
-        format!(
-            "Could not start {}. {e}",
-            command.get_program().to_string_lossy()
-        )
+struct TerminalInterruptGuard(libc::sigaction);
+
+impl TerminalInterruptGuard {
+    fn install() -> io::Result<Self> {
+        extern "C" fn keep_desktop_open(_: libc::c_int) {}
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = keep_desktop_open as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        let mut previous = std::mem::MaybeUninit::uninit();
+        if unsafe { libc::sigaction(libc::SIGINT, &action, previous.as_mut_ptr()) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(unsafe { previous.assume_init() }))
+    }
+}
+
+impl Drop for TerminalInterruptGuard {
+    fn drop(&mut self) {
+        unsafe { libc::sigaction(libc::SIGINT, &self.0, std::ptr::null_mut()) };
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ApplyCancel(Arc<OnceLock<OwnedFd>>);
+
+impl ApplyCancel {
+    pub fn interrupt(&self) -> Result<String, String> {
+        let unavailable = || "Cancel at the authorization prompt.".to_string();
+        let fd = self.0.get().ok_or_else(unavailable)?;
+        pidfd_send_signal(fd, Signal::INT).map_err(|_| unavailable())?;
+        Ok("Cancel requested. Waiting for the result…".into())
+    }
+}
+
+fn run_helper(mut command: Command, cancel: ApplyCancel) -> Result<Output, String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let _guard = TerminalInterruptGuard::install()
+        .map_err(|e| format!("Could not prepare terminal cancellation. {e}"))?;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start {program}. {e}"))?;
+    if let Ok(fd) = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()) {
+        let _ = cancel.0.set(fd);
+    }
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let errors = std::thread::Builder::new().spawn(move || read_pipe(stderr));
+    let reports = read_pipe(stdout);
+    let status = child.wait();
+    let stderr = errors.and_then(|reader| {
+        reader
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("Output reader stopped.")))
+    });
+    helper_output(&program, status, reports, stderr)
+}
+
+fn helper_output(
+    program: &str,
+    status: io::Result<ExitStatus>,
+    stdout: io::Result<Vec<u8>>,
+    stderr: io::Result<Vec<u8>>,
+) -> Result<Output, String> {
+    let read_error = |e| format!("Could not read the result of {program}. Check the GPU. {e}");
+    Ok(Output {
+        status: status.map_err(|e| format!("Could not wait for {program}. Check the GPU. {e}"))?,
+        stdout: stdout.map_err(read_error)?,
+        stderr: stderr.map_err(read_error)?,
     })
+}
+
+fn read_pipe(mut pipe: impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn apply(
+    args: Vec<String>,
+    auth: Option<AuthHelper>,
+    cancel: ApplyCancel,
+) -> Result<Output, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut command = apply_command(&exe, auth, sudo2::running_as_root(), |name| {
+        which::which(name).is_ok()
+    })?;
+    command.args(args);
+    run_helper(command, cancel)
 }
 
 pub fn sample(nvml: &Nvml, index: u32) -> Sample {
@@ -762,6 +846,32 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn errors_after_launch_identify_the_failed_stage() {
+        let failed = || io::Error::other("test failure");
+        let error = helper_output("helper", Err(failed()), Ok(vec![]), Ok(vec![])).unwrap_err();
+        assert!(error.starts_with("Could not wait for helper."));
+        let status = child_result(0, &[]).status;
+        for (out, err) in [(Err(failed()), Ok(vec![])), (Ok(vec![]), Err(failed()))] {
+            let error = helper_output("helper", Ok(status), out, err).unwrap_err();
+            assert!(error.starts_with("Could not read the result of helper."));
+        }
+    }
+
+    #[test]
+    fn helper_start_failure_is_distinct_from_a_completed_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Command::new(dir.path().join("missing"));
+        let error = run_helper(missing, ApplyCancel::default()).unwrap_err();
+        assert!(error.starts_with("Could not start "));
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf report; printf denied >&2; exit 1"]);
+        let output = run_helper(command, ApplyCancel::default()).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"report");
+        assert_eq!(output.stderr, b"denied");
+    }
+
+    #[test]
     fn selected_helper_handles_both_apply_and_clear_even_with_pkexec_installed() {
         let exe = Path::new("/opt/GPU tools/nvidia_oc");
         let mut card = live_card(0);
@@ -773,7 +883,7 @@ mod tests {
             };
             for clear in [None, Some(ClockDomain::Core), Some(ClockDomain::Memory)] {
                 let (_, args) = card.submission(clear);
-                let mut cmd = apply_command(exe, auth, false, true);
+                let mut cmd = apply_command(exe, auth, false, |_| true).unwrap();
                 cmd.args(&args);
                 assert_eq!(cmd.get_program(), helper);
                 let mut tokens = cmd.get_args();
@@ -786,16 +896,24 @@ mod tests {
     }
 
     #[test]
-    fn desktop_defaults_to_pkexec_then_leaves_selection_to_the_cli() {
+    fn desktop_starts_the_selected_helper_directly_for_cancellation() {
         let exe = Path::new("/opt/nvidia_oc");
+        let helpers = ["pkexec", "sudo", "doas"];
+        for (i, helper) in helpers.iter().enumerate() {
+            let cmd = apply_command(exe, None, false, |name| helpers[i..].contains(&name)).unwrap();
+            assert_eq!(cmd.get_program(), *helper);
+        }
+        assert!(apply_command(exe, None, false, |_| false).is_err());
         assert_eq!(
-            apply_command(exe, None, false, true).get_program(),
-            "pkexec"
+            apply_command(exe, None, true, |_| true)
+                .unwrap()
+                .get_program(),
+            exe
         );
-        assert_eq!(apply_command(exe, None, false, false).get_program(), exe);
-        assert_eq!(apply_command(exe, None, true, true).get_program(), exe);
         assert_eq!(
-            apply_command(exe, Some(AuthHelper::Pkexec), false, false).get_program(),
+            apply_command(exe, Some(AuthHelper::Pkexec), false, |_| false)
+                .unwrap()
+                .get_program(),
             "pkexec"
         );
     }

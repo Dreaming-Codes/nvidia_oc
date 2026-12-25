@@ -14,9 +14,11 @@ Build with stable Rust, pkg-config, the development libraries for Fontconfig, XC
 cargo run --features gui -- gui
 ```
 
-Run the desktop app as a regular user. By default, **Apply changes** and **Clear lock…** use PolicyKit if `pkexec` is on your `PATH`. Otherwise the CLI selects `sudo` first and `doas` second.
+Run the desktop app as a regular user. For **Apply changes** and **Clear lock…**, the app looks for `pkexec` (PolicyKit), then `sudo`, then `doas` and starts the first helper it finds.
 
 To choose an approved helper for the session, launch the GUI from a terminal with `--auth sudo`, `--auth doas` or `--auth pkexec`. For example, run `cargo run --features gui -- gui --auth doas` to use `doas` even when `pkexec` is installed. Keep the terminal open for `sudo` or `doas` prompts. If the selected helper is missing or denies a request, the app stops that request without trying another helper.
+
+To cancel authorization, press Escape in the app or cancel at the prompt. During Apply, Ctrl+C in the terminal interrupts the foreground request and keeps the desktop open. Escape requests an interrupt on systems that support Linux process file descriptors. If the helper cannot be interrupted, cancel at the prompt. The app waits for the result because some changes may already have reached the GPU.
 
 To explore the controls with two simulated GPUs and no hardware access, run
 `cargo run --features gui -- gui --demo`.

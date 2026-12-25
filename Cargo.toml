@@ -18,7 +18,8 @@ which = "8.0.0"
 gpui = { version = "0.3", optional = true }
 gpui_platform = { version = "0.3", features = ["wayland", "x11"], optional = true }
 tempfile = { version = "3", optional = true }
-rustix = { version = "1", features = ["fs"], optional = true }
+rustix = { version = "1", features = ["fs", "process"], optional = true }
+libc = { version = "0.2", optional = true }
 
 [features]
-gui = ["dep:gpui", "dep:gpui_platform", "dep:tempfile", "dep:rustix"]
+gui = ["dep:gpui", "dep:gpui_platform", "dep:tempfile", "dep:rustix", "dep:libc"]

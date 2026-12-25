@@ -79,12 +79,11 @@ fn button(id: &'static str, colors: &'static Palette) -> Stateful<Div> {
         .focus_visible(|d| d.border_color(rgb(0x229ce3)))
 }
 
-#[derive(PartialEq, Eq)]
 enum Activity {
     Idle,
     PickingFile,
     Confirming(Reset),
-    Applying,
+    Applying(ApplyCancel),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,8 +130,8 @@ impl Tuner {
         window.on_window_should_close(cx, move |_, cx| {
             tuner
                 .update(cx, |this, cx| {
-                    if this.activity == Activity::Applying {
-                        this.report(Ok("Wait for Apply to finish before closing.".into()));
+                    if matches!(this.activity, Activity::Applying(_)) {
+                        this.report(Ok("Wait for Apply or press Esc to cancel.".into()));
                         cx.notify();
                         return false;
                     }
@@ -214,7 +213,7 @@ impl Tuner {
     }
 
     fn select(&mut self, i: usize) {
-        if self.activity != Activity::Idle {
+        if !matches!(self.activity, Activity::Idle) {
             return;
         }
         self.selected = i;
@@ -246,7 +245,7 @@ impl Tuner {
     }
 
     fn profile(&mut self, save: bool, cx: &mut Context<Self>) {
-        if self.activity != Activity::Idle {
+        if !matches!(self.activity, Activity::Idle) {
             return;
         }
         self.commit_input();
@@ -319,7 +318,7 @@ impl Tuner {
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.activity != Activity::Idle {
+        if !matches!(self.activity, Activity::Idle) {
             return;
         }
         self.commit_input();
@@ -339,7 +338,7 @@ impl Tuner {
     }
 
     fn confirm_reset(&mut self, reset: Reset, window: &mut Window, cx: &mut Context<Self>) {
-        if self.activity != Activity::Idle {
+        if !matches!(self.activity, Activity::Idle) {
             return;
         }
         self.menu = false;
@@ -363,15 +362,16 @@ impl Tuner {
             }
             return;
         }
-        self.activity = Activity::Applying;
+        let cancel = ApplyCancel::default();
+        self.activity = Activity::Applying(cancel.clone());
         let auth = self.auth;
         self.report(Ok(match auth {
-            Some(AuthHelper::Sudo | AuthHelper::Doas) => "Applying… Check your terminal.".into(),
-            _ => "Applying changes…".into(),
+            Some(AuthHelper::Sudo | AuthHelper::Doas) => "Check terminal. Esc to cancel.".into(),
+            _ => "Applying… Esc to cancel.".into(),
         }));
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { model::apply(args, auth) })
+                .background_spawn(async move { model::apply(args, auth, cancel) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.activity = Activity::Idle;
@@ -638,7 +638,7 @@ impl Tuner {
                             .truncate(),
                     )
                     .when(
-                        self.cards.len() > 1 && self.activity == Activity::Idle,
+                        self.cards.len() > 1 && matches!(self.activity, Activity::Idle),
                         |d| {
                             d.cursor_pointer()
                                 .tab_index(0)
@@ -651,7 +651,7 @@ impl Tuner {
                                 .child(icon("down", SUBTLE))
                         },
                     )
-                    .when(self.menu && self.activity == Activity::Idle, |d| {
+                    .when(self.menu && matches!(self.activity, Activity::Idle), |d| {
                         d.child(gpui::deferred(
                             div()
                                 .absolute()
@@ -1178,6 +1178,10 @@ impl Render for Tuner {
             .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 match this.activity {
                     Activity::Idle => return,
+                    Activity::Applying(ref cancel) if e.keystroke.key == "escape" => {
+                        this.report(cancel.interrupt());
+                        cx.notify();
+                    }
                     Activity::Confirming(_) => match e.keystroke.key.as_str() {
                         "escape" => this.answer_reset(false, window, cx),
                         "tab" | "left" | "right" | "up" | "down" => {
