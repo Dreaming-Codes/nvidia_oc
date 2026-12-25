@@ -29,7 +29,7 @@ To explore the controls with two simulated GPUs and no hardware access, run
 Demo mode saves separate JSON profiles under a top-level `demo` key. The file picker suggests `nvidia_oc.demo.json`. Demo mode refuses to load or overwrite a live profile, including one selected with `--file`. The live desktop and startup CLI reject demo profiles. Use a separate path for each mode.
 
 - Use the moon or sun in the toolbar to switch themes. The app starts with your desktop appearance and saves your choice separately from GPU profiles in `$XDG_CONFIG_HOME/nvidia_oc/theme` (by default `~/.config/nvidia_oc/theme`).
-- Select a GPU to see its temperature, clocks, power draw and load. Each GPU keeps its own draft.
+- Select a GPU to see its temperature, clocks, power draw and load. Each GPU keeps its own draft. The live desktop requires a readable GPU UUID and checks it against the index when sampling and reading back changes.
 - Drag a slider or click its value and type a number. Press Enter to accept, Escape to cancel or use the arrow keys for fine adjustments. Power is shown in watts and stored in milliwatts. The power slider uses the configured limit. If the driver only reports the effective cap at startup, the slider starts disabled and **Save** preserves any existing power limit.
 - **Clock locks** sets a minimum and maximum for the core and memory independently. NVML does not report existing lock ranges. The switches track locks requested in this session. Turning off an applied switch and applying again clears the GPU’s current lock for that clock, even if another app has replaced it. The app asks for confirmation before clearing a hardware lock.
 - **Revert** discards pending edits. **Apply changes** sends settings you enter or load even when they match the displayed values. Editing either clock limit sends both ends of that range. This lets you restore a setting changed by another app.
@@ -45,25 +45,36 @@ Driver support varies. A reported range does not guarantee stability. Make small
 
 If the writer stops during an offset, power or temperature change and the driver cannot read it back, the app marks the value **Unverified**. After **Revert**, **Save** skips that setting while it remains unverified, keeping any existing profile value. Enter or load a value to include it again. For clocks, **Lock unverified** stays visible after **Revert**. Verify the GPU and either apply the desired range again or use **Clear lock…** after reverting the draft.
 
-The app stays open while Apply runs. If a session ends with a lock still active, reopen **Clock locks**, verify the GPU and choose **Clear lock…** beside the affected clock. This leaves pending edits unapplied. For terminal recovery with the desktop build, check the GPU index and run `sudo ./target/debug/nvidia_oc_apply clear --index 0 --reset-clock` for GPU 0’s core or `sudo ./target/debug/nvidia_oc_apply clear --index 0 --reset-mem-clock` for its memory. The writer emits JSON progress reports and clears the lock without a confirmation dialog. The CLI-only build has no reset command.
+The app stays open while Apply runs. If a session ends with a lock still active, reopen **Clock locks**, verify the GPU and choose **Clear lock…** beside the affected clock. This leaves pending edits unapplied. For terminal recovery with the desktop build, check the index and full UUID with `nvidia-smi --query-gpu=index,uuid --format=csv`. In the example below, replace `GPU-EXAMPLE` with GPU 0’s full UUID. Use `--reset-mem-clock` instead for the memory lock. The writer emits JSON progress reports and clears the lock without a confirmation dialog. The CLI-only build has no reset command.
+
+```bash
+sudo ./target/debug/nvidia_oc_apply clear --index 0 --uuid GPU-EXAMPLE --reset-clock
+```
 
 ### Delegated access
 
 Keep the desktop out of all elevation and cross-account grants. Review wildcard rules before installing the new executables. Install the matching desktop and writer together in an administrator-controlled directory before delegating access. Rules for the exact `nvidia_oc` executable do not cover either new binary.
 
-The writer requires root and never requests elevation itself. Its `set` command accepts settings only. Its `clear` command only removes locks. A draft that does both uses `apply-with-reset`, which applies the settings first and then clears the requested locks. Clearing a lock affects the GPU even if a different application set it. For `sudo` or `doas`, restrict the grant to the writer’s absolute path and the complete argument list, including the operation, GPU index, clock domain and values.
+The writer requires root and never requests elevation itself. Its `set` command accepts settings only. Its `clear` command only removes locks. A draft that does both uses `apply-with-reset`, which applies the settings first and then clears the requested locks. Clearing a lock affects the GPU even if a different application set it. For `sudo` or `doas`, restrict the grant to the writer’s absolute path and the complete argument list, including the operation, GPU index, full UUID, clock domain and values.
+
+The writer verifies the UUID on the selected NVML device before writing. If the mapping changes, reopen the desktop, check the new mapping and update the grants for that GPU. The original CLI and JSON profiles still use indices. Verify their mapping after driver or hardware changes before loading or applying them.
 
 PolicyKit is opt-in. To use `./target/debug/nvidia_oc_gui --auth pkexec`, an administrator must also configure `/etc/nvidia_oc-pkexec.json`. Use a regular file owned by root with mode `0600`. The writer rejects symbolic links and files writable by the group or others. It checks the invoking UID supplied by `pkexec` and the complete argument list on every request, even if PolicyKit remembers a previous authorization. Missing or invalid rules deny the request.
 
-**Plan recovery before granting a combined operation.** If the power limit succeeds and the writer stops before clearing the core lock, the limit stays applied. The desktop removes the confirmed edit, so the next Apply sends only `clear`. Every retry needs its own authorization under `pkexec`, `sudo` or `doas`. Permission for the original request alone will leave that retry blocked.
+**Plan recovery before granting a combined operation.** If the power limit succeeds, it stays applied even if the core lock reset fails. Check the reset result before retrying.
 
-The example below lets UID 1000 apply a 220 W limit and clear the core lock on GPU 0 together. The second entry permits the remaining clear independently, even outside recovery. Include it only if the user may clear that lock at any time. Otherwise arrange for an administrator to verify the GPU and finish the reset. Each array is a complete request in argument order, without the executable name.
+- If the writer reports a rejection or its complete report shows the reset never started, the reset remains pending. With no other edits, **Apply changes** sends only `clear`.
+- If the reset started without a confirmed result, or the writer’s output was incomplete, check for **Lock unverified**. Verify the GPU and use **Clear lock…** if the lock still needs to be removed. **Apply changes** does not retry an unverified reset automatically.
+
+Both recovery paths require permission for a standalone clear under the selected helper. A combined grant alone does not provide it.
+
+Replace `GPU-EXAMPLE` with the full UUID in both entries. The example below lets UID 1000 apply a 220 W limit and clear the core lock on GPU 0 together. The second entry permits the remaining clear independently, even outside recovery. Include it only if the user may clear that lock at any time. Otherwise arrange for an administrator to verify the GPU and finish the reset. Each array is a complete request in argument order, without the executable name.
 
 ```json
 {
   "1000": [
-    ["apply-with-reset", "--index", "0", "--power-limit", "220000", "--reset-clock"],
-    ["clear", "--index", "0", "--reset-clock"]
+    ["apply-with-reset", "--index", "0", "--uuid", "GPU-EXAMPLE", "--power-limit", "220000", "--reset-clock"],
+    ["clear", "--index", "0", "--uuid", "GPU-EXAMPLE", "--reset-clock"]
   ]
 }
 ```
@@ -78,11 +89,11 @@ The examples use the default Cargo debug binary from the repository root. The de
 ./target/debug/nvidia_oc set --index 0 --power-limit 200000 --freq-offset 160 --mem-offset 850 --min-clock 0 --max-clock 2000
 ```
 
-The CLI looks for `sudo`, then `doas`, then `pkexec` and uses the first one it finds. If your account uses `doas` and `sudo` is also installed, choose `doas` explicitly. The first example sets a power limit through the CLI. The second requires the desktop build and clears GPU 0’s current core lock.
+The CLI looks for `sudo`, then `doas`, then `pkexec` and uses the first one it finds. If your account uses `doas` and `sudo` is also installed, choose `doas` explicitly. The first example sets a power limit through the CLI. The second requires the desktop build and clears GPU 0’s current core lock. Replace `GPU-EXAMPLE` with the full UUID from `nvidia-smi --query-gpu=index,uuid --format=csv`.
 
 ```bash
 doas ./target/debug/nvidia_oc set --index 0 --power-limit 200000
-doas ./target/debug/nvidia_oc_apply clear --index 0 --reset-clock
+doas ./target/debug/nvidia_oc_apply clear --index 0 --uuid GPU-EXAMPLE --reset-clock
 ```
 
 ### P0-only offsets
@@ -113,7 +124,7 @@ Before replacing the installed binary, run the new build against each startup pr
 ./target/debug/nvidia_oc --file /etc/nvidia_oc.json check
 ```
 
-The check uses the startup parser without requesting elevation or accessing a GPU. It verifies the file format and setting combinations. It cannot verify device availability, driver support or hardware limits.
+The check uses the startup parser without requesting elevation or accessing a GPU. It verifies the file format and setting combinations. It cannot verify device availability, driver support or hardware limits. You can pipe a profile into `nvidia_oc --file /dev/stdin check`. To apply a profile that requires elevation, save it to a regular file first so the authorized process can reopen it.
 
 For each reported GPU, supply both `minClock` and `maxClock` or remove both. Do the same for `minMemClock` and `maxMemClock`. The maximum must be positive and at least the minimum. Run the check again and confirm that it succeeds before switching the service to the new binary.
 

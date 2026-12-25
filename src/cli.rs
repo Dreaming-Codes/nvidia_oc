@@ -63,8 +63,14 @@ impl SetArgs {
 }
 
 pub fn run() {
-    let cli = Cli::parse();
+    execute(
+        Cli::parse(),
+        || escalate_permissions().expect("Failed to escalate permissions"),
+        || Nvml::init().expect("Failed to initialize NVML"),
+    );
+}
 
+fn execute(cli: Cli, elevate: impl FnOnce(), init_nvml: impl FnOnce() -> Nvml) {
     match &cli.command {
         Some(Commands::Set(args)) => {
             let sets = args.settings();
@@ -75,14 +81,14 @@ pub fn run() {
                 )
                 .exit();
             }
-            escalate_permissions().expect("Failed to escalate permissions");
+            elevate();
 
             sudo2::escalate_if_needed()
                 .or_else(|_| sudo2::doas())
                 .or_else(|_| sudo2::pkexec())
                 .expect("Failed to escalate privileges");
 
-            let nvml = Nvml::init().expect("Failed to initialize NVML");
+            let nvml = init_nvml();
 
             let mut device = nvml.device_by_index(args.index).expect("Failed to get GPU");
 
@@ -90,7 +96,7 @@ pub fn run() {
             println!("Successfully set GPU parameters.");
         }
         Some(Commands::Get { index }) => {
-            let nvml = Nvml::init().expect("Failed to initialize NVML");
+            let nvml = init_nvml();
             let device = nvml.device_by_index(*index).expect("Failed to get GPU");
 
             let freq_offset = device.gpc_clock_vf_offset();
@@ -137,19 +143,21 @@ pub fn run() {
         }
         None | Some(Commands::Check) => {
             let path = cli.file.unwrap_or_else(|| "/etc/nvidia_oc.json".into());
-            let config = read_startup_profile(&path).unwrap_or_else(|message| {
+            let check = matches!(cli.command, Some(Commands::Check));
+            let must_reopen = !check && !sudo2::running_as_root();
+            let config = read_startup_profile(&path, must_reopen).unwrap_or_else(|message| {
                 eprintln!("Cannot use {}. {message}", path.display());
                 std::process::exit(1);
             });
-            if matches!(cli.command, Some(Commands::Check)) {
+            if check {
                 println!(
                     "Startup profile passed offline validation. Hardware limits were not checked."
                 );
                 return;
             }
 
-            escalate_permissions().expect("Failed to escalate permissions");
-            let nvml = Nvml::init().expect("Failed to initialize NVML");
+            elevate();
+            let nvml = init_nvml();
 
             for (index, sets) in config.sets {
                 let mut device = nvml.device_by_index(index).expect("Failed to get GPU");
@@ -163,9 +171,13 @@ pub fn run() {
     }
 }
 
-fn read_startup_profile(path: &std::path::Path) -> Result<Config, String> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
-    let config: Config = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+fn read_startup_profile(path: &std::path::Path, must_reopen: bool) -> Result<Config, String> {
+    if must_reopen && !path.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("Applying with elevation requires a regular profile file. Save the input to disk first.".into());
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let config: Config =
+        serde_json::from_reader(io::BufReader::new(file)).map_err(|e| e.to_string())?;
     let mut invalid = Vec::new();
     for (&index, settings) in &config.sets {
         if let Err(message) = settings.validate() {
@@ -218,6 +230,33 @@ mod tests {
             unreachable!()
         };
         args.settings()
+    }
+
+    #[test]
+    fn offline_check_never_escalates_or_loads_nvml() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/example_config.json");
+        let cli = Cli::try_parse_from(["nvidia_oc", "--file", path, "check"]).unwrap();
+        execute(
+            cli,
+            || panic!("requested elevation"),
+            || panic!("initialized NVML"),
+        );
+    }
+
+    #[test]
+    fn elevated_apply_refuses_a_pipe_before_reading_it() {
+        use std::{io::Read, os::fd::AsRawFd};
+        let (mut reader, mut writer) = io::pipe().unwrap();
+        std::io::Write::write_all(&mut writer, b"{}").unwrap();
+        drop(writer);
+        let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
+        let error = read_startup_profile(std::path::Path::new(&path), true)
+            .err()
+            .unwrap();
+        assert!(error.contains("regular profile file"));
+        let mut contents = String::new();
+        reader.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "{}");
     }
 
     #[test]

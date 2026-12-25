@@ -1,3 +1,4 @@
+use crate::writer::GpuTarget;
 use crate::{
     get_acoustic_temperature, get_acoustic_temperature_range, AuthHelper, ClockDomain, Config,
     Scalar, Sets, Setting, WriteReport,
@@ -89,6 +90,16 @@ fn values(s: Sets) -> Values {
     ]
 }
 
+pub fn read_values(gpu: &Device) -> Values {
+    values(Sets {
+        freq_offset: gpu.gpc_clock_vf_offset().ok(),
+        mem_offset: gpu.mem_clock_vf_offset().ok(),
+        power_limit: gpu.power_management_limit().ok(),
+        target_temp: get_acoustic_temperature(gpu),
+        ..Default::default()
+    })
+}
+
 pub fn number(i: usize, n: i64) -> String {
     match i {
         POWER => (n as f64 / 1000.).to_string(),
@@ -119,7 +130,7 @@ pub struct Card {
     edited: [bool; 8],
     unverified: [bool; GPU_MIN],
     demo: bool,
-    pub index: u32,
+    pub target: GpuTarget,
     pub name: String,
     pub current: Values,
     pub draft: Values,
@@ -128,7 +139,8 @@ pub struct Card {
 }
 
 impl Card {
-    pub fn read(index: u32, gpu: Device) -> Self {
+    pub fn read(index: u32, gpu: Device) -> Option<Self> {
+        let uuid = gpu.uuid().ok().filter(|id| !id.is_empty())?;
         let offset = |clock, fallback| {
             gpu.clock_offset(clock, PerformanceState::Zero)
                 .map(|o| (o.min_clock_offset_mhz as i64, o.max_clock_offset_mhz as i64))
@@ -147,16 +159,10 @@ impl Card {
             gpu.max_clock_info(Clock::Graphics).unwrap_or(4000) as i64,
         );
         let mem_range = (0, gpu.max_clock_info(Clock::Memory).unwrap_or(16000) as i64);
-        let current = values(Sets {
-            freq_offset: gpu.gpc_clock_vf_offset().ok(),
-            mem_offset: gpu.mem_clock_vf_offset().ok(),
-            power_limit: gpu.power_management_limit().ok(),
-            target_temp: get_acoustic_temperature(&gpu),
-            ..Default::default()
-        });
-        Self {
+        let current = read_values(&gpu);
+        Some(Self {
             demo: false,
-            index,
+            target: GpuTarget { index, uuid },
             name: gpu.name().unwrap_or_else(|_| format!("GPU {index}")),
             current,
             draft: current,
@@ -173,7 +179,7 @@ impl Card {
                 mem_range,
                 mem_range,
             ],
-        }
+        })
     }
 
     pub fn unverified(&self, i: usize) -> bool {
@@ -265,7 +271,7 @@ impl Card {
         } else {
             serde_json::from_slice(data).map_err(|e| format!("Invalid live profile. {e}"))?
         };
-        let entry = config.sets.get(&self.index).copied();
+        let entry = config.sets.get(&self.target.index).copied();
         if entry.is_some_and(|settings| settings.p0_only) {
             return Err(
                 "Use the CLI for P0-only profiles. Desktop offsets apply to all states.".into(),
@@ -278,7 +284,7 @@ impl Card {
         let data = fs::read(path).map_err(|e| e.to_string())?;
         let settings = self
             .profile_entry(&data)?
-            .ok_or_else(|| format!("No settings for GPU {} in this file.", self.index))?;
+            .ok_or_else(|| format!("No settings for GPU {} in this file.", self.target.index))?;
         let imported = values(settings);
         self.validate(imported)?;
         self.revert();
@@ -339,7 +345,7 @@ impl Card {
         } else {
             &mut doc
         };
-        profile["sets"][self.index.to_string()] = entry;
+        profile["sets"][self.target.index.to_string()] = entry;
         let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut file, &doc).map_err(|e| e.to_string())?;
         if let Some((_, access)) = &original {
@@ -401,9 +407,15 @@ impl Card {
     }
 
     pub fn submission(&self, clear_only: Option<ClockDomain>) -> (Submission, Vec<String>) {
-        let mut args = vec!["set".into(), "--index".into(), self.index.to_string()];
+        let mut args = vec![
+            "set".into(),
+            "--index".into(),
+            self.target.index.to_string(),
+            "--uuid".into(),
+            self.target.uuid.clone(),
+        ];
         let mut submission = Submission {
-            index: self.index,
+            target: self.target.clone(),
             requested: HashSet::new(),
             change: match clear_only {
                 Some(domain) => Change::Clear(domain),
@@ -568,7 +580,7 @@ enum Change {
 }
 
 pub struct Submission {
-    pub index: u32,
+    pub target: GpuTarget,
     change: Change,
     requested: HashSet<Setting>,
 }
@@ -591,8 +603,8 @@ impl Submission {
         let output = result?;
         let card = cards
             .iter_mut()
-            .find(|c| c.index == self.index)
-            .ok_or_else(|| format!("GPU {} is no longer available.", self.index))?;
+            .find(|c| c.target == self.target)
+            .ok_or_else(|| format!("GPU {} is no longer available.", self.target.index))?;
         let success = output.status.as_ref().is_ok_and(ExitStatus::success);
         let mut pending = if output.stdout_complete {
             HashSet::new()
@@ -848,8 +860,8 @@ pub fn apply(
     run_helper(command, cancel)
 }
 
-pub fn sample(nvml: &Nvml, index: u32) -> Sample {
-    let Ok(gpu) = nvml.device_by_index(index) else {
+pub fn sample(nvml: &Nvml, target: &GpuTarget) -> Sample {
+    let Ok(gpu) = target.resolve(nvml) else {
         return [None; 5];
     };
     [
@@ -877,7 +889,10 @@ pub fn demo_card(index: u32) -> Card {
     ];
     Card {
         demo: true,
-        index,
+        target: GpuTarget {
+            index,
+            uuid: format!("DEMO-{index}"),
+        },
         name: if first {
             "GeForce RTX 4070 Ti"
         } else {
@@ -914,7 +929,7 @@ pub fn demo_sample(card: &Card, tick: u32) -> Sample {
             + ((tick + n) as f32 * 0.13).cos() * 0.27
     };
     let clock = |i: usize, base: f32, delta: f32| (base + delta) as i64 + v[i].unwrap_or(0);
-    let factor = if card.index == 0 { 1. } else { 0.76 };
+    let factor = if card.target.index == 0 { 1. } else { 0.76 };
     let mut core = clock(CORE, 2480. * factor, wave(2) * 135.);
     let mut mem = clock(MEMORY, 9800. * factor, wave(16) * 200.);
     for (n, i) in [(&mut core, GPU_MIN), (&mut mem, MEM_MIN)] {
@@ -1040,8 +1055,8 @@ mod tests {
 
     fn parse_submission(card: &Card, args: Vec<String>) -> (Sets, Resets) {
         let args = std::iter::once("nvidia_oc_apply".to_owned()).chain(args);
-        let (index, sets, resets) = Writer::try_parse_from(args).unwrap().request().unwrap();
-        assert_eq!(index, card.index);
+        let (target, sets, resets) = Writer::try_parse_from(args).unwrap().request().unwrap();
+        assert_eq!(target, card.target);
         (sets, resets)
     }
 
@@ -1289,6 +1304,24 @@ mod tests {
             .is_err());
         assert_eq!(cards[0].current[domain.range()], [None, None]);
         assert_eq!(cards[0].draft[domain.range()], [Some(900), Some(2100)]);
+    }
+
+    #[test]
+    fn completion_cannot_update_a_replacement_gpu_at_the_same_index() {
+        let mut card = live_card(0);
+        card.edit(POWER, 220000);
+        let submission = card.submission(None).0;
+        let mut replacement = live_card(0);
+        replacement.target.uuid = "GPU-replacement".into();
+        let original = replacement.current;
+        let result = submission.finish(
+            std::slice::from_mut(&mut replacement),
+            Ok(child_result(0, &[])),
+            Some(card.draft),
+        );
+        assert!(result.is_err());
+        assert_eq!(replacement.current, original);
+        assert_eq!(replacement.draft, original);
     }
 
     #[test]

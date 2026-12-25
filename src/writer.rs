@@ -1,6 +1,6 @@
 use crate::{ClockDomain, Sets, Setting, WriteReport};
 use clap::{Args, Parser, Subcommand};
-use nvml_wrapper::Nvml;
+use nvml_wrapper::{Device, Nvml};
 use std::{
     collections::HashMap,
     fs::OpenOptions,
@@ -49,6 +49,27 @@ fn authorize() -> Result<(), &'static str> {
     )
 }
 
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GpuTarget {
+    #[arg(long, help = "NVML GPU index")]
+    pub index: u32,
+    #[arg(long, help = "Full GPU UUID expected at that index")]
+    pub uuid: String,
+}
+
+impl GpuTarget {
+    pub fn resolve<'a>(&self, nvml: &'a Nvml) -> Result<Device<'a>, &'static str> {
+        let device = nvml
+            .device_by_index(self.index)
+            .map_err(|_| "GPU unavailable.")?;
+        let uuid = device.uuid().map_err(|_| "Cannot verify the GPU UUID.")?;
+        if uuid.is_empty() || uuid != self.uuid {
+            return Err("GPU identity changed. Verify the index and UUID before retrying.");
+        }
+        Ok(device)
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(version, about = "Apply an authorized desktop request to a single GPU")]
 pub(crate) struct Writer {
@@ -60,22 +81,22 @@ pub(crate) struct Writer {
 enum Operation {
     #[command(about = "Apply settings without clearing any clock locks")]
     Set {
-        #[arg(long)]
-        index: u32,
+        #[command(flatten)]
+        target: GpuTarget,
         #[command(flatten)]
         sets: Sets,
     },
     #[command(about = "Clear current locks, including locks set by other applications")]
     Clear {
-        #[arg(long)]
-        index: u32,
+        #[command(flatten)]
+        target: GpuTarget,
         #[command(flatten)]
         resets: Resets,
     },
     #[command(about = "Apply settings and clear current locks in other clock domains")]
     ApplyWithReset {
-        #[arg(long)]
-        index: u32,
+        #[command(flatten)]
+        target: GpuTarget,
         #[command(flatten)]
         sets: Sets,
         #[command(flatten)]
@@ -93,15 +114,15 @@ pub(crate) struct Resets {
 }
 
 impl Writer {
-    pub(crate) fn request(self) -> Result<(u32, Sets, Resets), &'static str> {
-        let (index, sets, resets) = match self.operation {
-            Operation::Set { index, sets } => (index, sets, Resets::default()),
-            Operation::Clear { index, resets } => (index, Sets::default(), resets),
+    pub(crate) fn request(self) -> Result<(GpuTarget, Sets, Resets), &'static str> {
+        let (target, sets, resets) = match self.operation {
+            Operation::Set { target, sets } => (target, sets, Resets::default()),
+            Operation::Clear { target, resets } => (target, Sets::default(), resets),
             Operation::ApplyWithReset {
-                index,
+                target,
                 sets,
                 resets,
-            } => (index, sets, resets),
+            } => (target, sets, resets),
         };
         sets.validate()?;
         if (resets.reset_clock && sets.min_clock.is_some())
@@ -109,7 +130,7 @@ impl Writer {
         {
             return Err("Cannot set and clear the same clock lock.");
         }
-        Ok((index, sets, resets))
+        Ok((target, sets, resets))
     }
 }
 
@@ -121,7 +142,7 @@ fn report(event: WriteReport) {
 }
 
 pub fn run() {
-    let (index, sets, resets) = Writer::parse().request().unwrap_or_else(|message| {
+    let (target, sets, resets) = Writer::parse().request().unwrap_or_else(|message| {
         clap::Error::raw(
             clap::error::ErrorKind::ArgumentConflict,
             format!("{message}\n"),
@@ -133,7 +154,10 @@ pub fn run() {
         std::process::exit(1);
     }
     let nvml = Nvml::init().expect("Failed to initialize NVML");
-    let mut device = nvml.device_by_index(index).expect("Failed to get GPU");
+    let mut device = target.resolve(&nvml).unwrap_or_else(|message| {
+        eprintln!("Failed to select GPU {}. {message}", target.index);
+        std::process::exit(1);
+    });
     sets.apply(&mut device, report);
     if resets.reset_clock {
         Setting::Clock(ClockDomain::Core)
@@ -153,7 +177,7 @@ mod tests {
 
     #[test]
     fn pkexec_requires_a_fresh_exact_match_for_each_user_and_request() {
-        let rules = br#"{"1000":[["clear","--index","0","--reset-clock"],["set","--index","0","--power-limit","220000"]]}"#;
+        let rules = br#"{"1000":[["clear","--index","0","--uuid","GPU-A","--reset-clock"],["set","--index","0","--uuid","GPU-A","--power-limit","220000"]]}"#;
         let allowed = |uid, request: &str| {
             let args = request
                 .split_whitespace()
@@ -161,33 +185,58 @@ mod tests {
                 .collect::<Vec<_>>();
             authorize_pkexec(uid, &args, &rules[..]).is_ok()
         };
-        assert!(allowed("1000", "clear --index 0 --reset-clock"));
-        assert!(!allowed("1001", "clear --index 0 --reset-clock"));
-        assert!(!allowed("1000", "clear --index 1 --reset-clock"));
-        assert!(!allowed("1000", "clear --index 0 --reset-mem-clock"));
-        assert!(!allowed(
+        assert!(allowed(
             "1000",
-            "clear --index 0 --reset-clock --reset-mem-clock"
+            "clear --index 0 --uuid GPU-A --reset-clock"
         ));
-        assert!(allowed("1000", "set --index 0 --power-limit 220000"));
-        assert!(!allowed("1000", "set --index 0 --power-limit 225000"));
         assert!(!allowed(
             "1000",
-            "apply-with-reset --index 0 --power-limit 220000 --reset-clock"
+            "clear --index 0 --uuid GPU-B --reset-clock"
+        ));
+        assert!(!allowed(
+            "1001",
+            "clear --index 0 --uuid GPU-A --reset-clock"
+        ));
+        assert!(!allowed(
+            "1000",
+            "clear --index 1 --uuid GPU-A --reset-clock"
+        ));
+        assert!(!allowed(
+            "1000",
+            "clear --index 0 --uuid GPU-A --reset-mem-clock"
+        ));
+        assert!(!allowed(
+            "1000",
+            "clear --index 0 --uuid GPU-A --reset-clock --reset-mem-clock"
+        ));
+        assert!(allowed(
+            "1000",
+            "set --index 0 --uuid GPU-A --power-limit 220000"
+        ));
+        assert!(!allowed(
+            "1000",
+            "set --index 0 --uuid GPU-A --power-limit 225000"
+        ));
+        assert!(!allowed(
+            "1000",
+            "apply-with-reset --index 0 --uuid GPU-A --power-limit 220000 --reset-clock"
         ));
     }
 
     #[test]
     fn writer_operations_have_separate_permissions() {
         for args in [
-            "set --index 0 --power-limit 220000 --reset-clock",
-            "set --index 0 --reset-mem-clock",
-            "clear --index 0 --reset-clock --freq-offset 20",
-            "apply-with-reset --index 0 --reset-clock",
-            "apply-with-reset --index 0 --power-limit 220000",
-            "apply-with-reset --index 0 --reset-clock --min-clock 900 --max-clock 2200",
-            "apply-with-reset --index 0 --reset-mem-clock --min-mem-clock 900 --max-mem-clock 2200",
-            "set --index 0 --freq-offset 100 --p0-only",
+            "set --index 0 --power-limit 220000",
+            "clear --index 0 --reset-clock",
+            "apply-with-reset --index 0 --power-limit 220000 --reset-clock",
+            "set --index 0 --uuid GPU-A --power-limit 220000 --reset-clock",
+            "set --index 0 --uuid GPU-A --reset-mem-clock",
+            "clear --index 0 --uuid GPU-A --reset-clock --freq-offset 20",
+            "apply-with-reset --index 0 --uuid GPU-A --reset-clock",
+            "apply-with-reset --index 0 --uuid GPU-A --power-limit 220000",
+            "apply-with-reset --index 0 --uuid GPU-A --reset-clock --min-clock 900 --max-clock 2200",
+            "apply-with-reset --index 0 --uuid GPU-A --reset-mem-clock --min-mem-clock 900 --max-mem-clock 2200",
+            "set --index 0 --uuid GPU-A --freq-offset 100 --p0-only",
             "gui --demo",
             "--file profile.json",
         ] {

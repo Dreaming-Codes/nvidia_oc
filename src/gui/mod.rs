@@ -232,7 +232,11 @@ impl Tuner {
             let connected = Nvml::init().and_then(|nvml| {
                 let count = nvml.device_count()?;
                 self.cards = (0..count)
-                    .filter_map(|i| nvml.device_by_index(i).ok().map(|gpu| Card::read(i, gpu)))
+                    .filter_map(|i| {
+                        nvml.device_by_index(i)
+                            .ok()
+                            .and_then(|gpu| Card::read(i, gpu))
+                    })
                     .collect();
                 self.nvml = Some(nvml);
                 Ok(())
@@ -242,7 +246,7 @@ impl Tuner {
                 return;
             }
             if self.cards.is_empty() {
-                self.status = "No accessible NVIDIA GPUs found.".into();
+                self.status = "No accessible NVIDIA GPUs with a readable UUID found.".into();
                 return;
             }
         }
@@ -266,7 +270,7 @@ impl Tuner {
     fn sample(&mut self) {
         let card = &self.cards[self.selected];
         let s = match &self.nvml {
-            Some(nvml) => sample(nvml, card.index),
+            Some(nvml) => sample(nvml, &card.target),
             None => demo_sample(card, self.tick),
         };
         self.tick += 1;
@@ -425,8 +429,8 @@ impl Tuner {
                     .nvml
                     .as_ref()
                     .filter(|_| clear_only.is_none())
-                    .and_then(|n| n.device_by_index(submission.index).ok())
-                    .map(|gpu| Card::read(submission.index, gpu).current);
+                    .and_then(|n| submission.target.resolve(n).ok())
+                    .map(|gpu| read_values(&gpu));
                 let status = submission.finish(&mut this.cards, result, readback);
                 this.report(match clear_only {
                     Some(_) => status.map(|_| "Clock lock cleared".into()),
@@ -463,7 +467,7 @@ impl Tuner {
 
     fn reset_dialog(&self, reset: Reset, cx: &mut Context<Self>) -> Div {
         let colors = self.theme.colors();
-        let index = self.cards[self.selected].index;
+        let index = self.cards[self.selected].target.index;
         let domains = match reset {
             Reset::Pending(domains) => domains,
             Reset::Only(ClockDomain::Core) => "core clock lock",
@@ -678,7 +682,7 @@ impl Tuner {
                     .rounded(px(9.))
                     .bg(rgb(0x203c43))
                     .px_3()
-                    .child(label(format!("GPU {}", card.index), 13., SUBTLE))
+                    .child(label(format!("GPU {}", card.target.index), 13., SUBTLE))
                     .child(
                         label(card.name.trim_start_matches("NVIDIA "), 15., 0xffffff)
                             .font_weight(FontWeight::MEDIUM)
@@ -726,7 +730,11 @@ impl Tuner {
                                         .cursor_pointer()
                                         .hover(|d| d.bg(rgb(0x37616a)))
                                         .focus_visible(|d| d.bg(rgb(0x37616a)))
-                                        .child(label(format!("GPU {}", gpu.index), 13., SUBTLE))
+                                        .child(label(
+                                            format!("GPU {}", gpu.target.index),
+                                            13.,
+                                            SUBTLE,
+                                        ))
                                         .child(
                                             label(
                                                 gpu.name.trim_start_matches("NVIDIA "),
