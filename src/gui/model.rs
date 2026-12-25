@@ -49,7 +49,7 @@ pub type Sample = [Option<u32>; 5];
 pub enum SaveOutcome {
     Saved,
     KeptExistingValues,
-    SkippedUnverified,
+    SkippedSnapshots,
 }
 
 impl ClockDomain {
@@ -107,14 +107,9 @@ struct DemoProfile {
     demo: Config,
 }
 
-#[derive(Clone, Copy, Default)]
-struct ScalarState {
-    edited: bool,
-    unverified: bool,
-}
-
 pub struct Card {
-    scalar_state: [ScalarState; GPU_MIN],
+    edited: [bool; 8],
+    unverified: [bool; GPU_MIN],
     demo: bool,
     pub index: u32,
     pub name: String,
@@ -158,7 +153,8 @@ impl Card {
             current,
             draft: current,
             unconfirmed: HashSet::new(),
-            scalar_state: [ScalarState::default(); GPU_MIN],
+            edited: [false; 8],
+            unverified: [false; GPU_MIN],
             ranges: [
                 offset(Clock::Graphics, (-500, 500)),
                 offset(Clock::Memory, (-2000, 2000)),
@@ -173,11 +169,11 @@ impl Card {
     }
 
     pub fn unverified(&self, i: usize) -> bool {
-        i < GPU_MIN && self.scalar_state[i].unverified
+        i < GPU_MIN && self.unverified[i]
     }
 
     pub fn changed(&self, i: usize) -> bool {
-        self.current[i] != self.draft[i] || (i < GPU_MIN && self.scalar_state[i].edited)
+        self.current[i] != self.draft[i] || self.edited[i]
     }
 
     pub fn change_count(&self) -> usize {
@@ -186,16 +182,12 @@ impl Card {
 
     pub fn edit(&mut self, i: usize, value: i64) {
         self.draft[i] = Some(value);
-        if i < GPU_MIN {
-            self.scalar_state[i].edited = true;
-        }
+        self.edited[i] = true;
     }
 
     pub fn revert(&mut self) {
         self.draft = self.current;
-        for state in &mut self.scalar_state {
-            state.edited = false;
-        }
+        self.edited.fill(false);
     }
 
     pub fn editable(&self, i: usize) -> bool {
@@ -242,9 +234,6 @@ impl Card {
     }
 
     fn validate_value(&self, i: usize, n: i64) -> Result<(), String> {
-        if i >= GPU_MIN && Some(n) == self.current[i] {
-            return Ok(());
-        }
         let (lo, hi) = self.ranges[i];
         if (i < GPU_MIN && self.current[i].is_none()) || lo >= hi {
             return Err(format!("{} is unavailable on this GPU.", LABELS[i]));
@@ -306,11 +295,13 @@ impl Card {
             .map_err(|e| format!("Cannot lock profile directory. Try saving again. {e}"))?;
         let original = read_profile(&path)?;
         let mut v = self.draft;
-        let mut skipped_unverified = false;
-        for (value, state) in v.iter_mut().zip(self.scalar_state) {
-            if state.unverified && !state.edited {
+        let mut skipped_snapshots = false;
+        for (i, value) in v.iter_mut().take(GPU_MIN).enumerate() {
+            if !self.changed(i)
+                && (self.unverified(i) || value.is_some_and(|n| self.validate_value(i, n).is_err()))
+            {
                 *value = None;
-                skipped_unverified = true;
+                skipped_snapshots = true;
             }
         }
         let mut doc = match &original {
@@ -361,8 +352,8 @@ impl Card {
         parent
             .sync_all()
             .map_err(|e| format!("Profile replaced, but directory sync failed. {e}"))?;
-        Ok(if skipped_unverified {
-            SaveOutcome::SkippedUnverified
+        Ok(if skipped_snapshots {
+            SaveOutcome::SkippedSnapshots
         } else if v == self.draft {
             SaveOutcome::Saved
         } else {
@@ -380,8 +371,23 @@ impl Card {
         }
     }
 
+    pub fn toggle_clock(&mut self, domain: ClockDomain) {
+        let i = domain.range().start;
+        if self.draft[i].is_some() {
+            self.draft[domain.range()].fill(None);
+            self.edited[domain.range()].fill(false);
+        } else {
+            self.edit(i, self.current[i].unwrap_or(0));
+            self.edit(i + 1, self.current[i + 1].unwrap_or(self.ranges[i].1));
+        }
+    }
+
+    fn clock_changed(&self, domain: ClockDomain) -> bool {
+        domain.range().any(|i| self.changed(i))
+    }
+
     pub fn confirm_clear(&mut self, domain: ClockDomain) {
-        if self.draft[domain.range()] == self.current[domain.range()] {
+        if !self.clock_changed(domain) {
             self.draft[domain.range()].fill(None);
         }
         self.current[domain.range()].fill(None);
@@ -415,7 +421,7 @@ impl Card {
         }
         // NVML requires both endpoints even when only one changed.
         for (i, domain) in [(GPU_MIN, ClockDomain::Core), (MEM_MIN, ClockDomain::Memory)] {
-            if self.current[i..=i + 1] == self.draft[i..=i + 1] {
+            if !self.clock_changed(domain) {
                 continue;
             }
             if let (Some(a), Some(b)) = (self.draft[i], self.draft[i + 1]) {
@@ -558,13 +564,16 @@ impl Submission {
                         (Change::Apply(draft), Setting::Clock(domain)) => {
                             card.unconfirmed.remove(&domain);
                             card.current[domain.range()].copy_from_slice(&draft[domain.range()]);
+                            if card.draft[domain.range()] == draft[domain.range()] {
+                                card.edited[domain.range()].fill(false);
+                            }
                         }
                         (Change::Apply(draft), Setting::Scalar(field)) => {
                             let i = field as usize;
                             card.current[i] = draft[i];
-                            card.scalar_state[i].unverified = false;
+                            card.unverified[i] = false;
                             if card.draft[i] == draft[i] {
-                                card.scalar_state[i].edited = false;
+                                card.edited[i] = false;
                             }
                         }
                     }
@@ -587,7 +596,7 @@ impl Submission {
                             card.draft[i] = measured;
                         }
                         card.current[i] = measured;
-                        card.scalar_state[i].unverified = false;
+                        card.unverified[i] = false;
                     }
                 }
                 pending.retain(|setting| match setting {
@@ -606,7 +615,7 @@ impl Submission {
                         card.unconfirmed.insert(domain);
                         card.current[domain.range()].fill(None);
                     }
-                    Setting::Scalar(field) => card.scalar_state[field as usize].unverified = true,
+                    Setting::Scalar(field) => card.unverified[field as usize] = true,
                 }
             }
             return Err("GPU change unconfirmed. Check unverified settings.".into());
@@ -678,7 +687,8 @@ pub fn demo_card(index: u32) -> Card {
         current,
         draft: current,
         unconfirmed: HashSet::new(),
-        scalar_state: [ScalarState::default(); GPU_MIN],
+        edited: [false; 8],
+        unverified: [false; GPU_MIN],
         ranges: [
             (-500, 500),
             (-2000, 2000),
@@ -1116,17 +1126,11 @@ mod tests {
             let config: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             config.sets[&0]
         };
-        assert_eq!(
-            cards[0].save(&path).unwrap(),
-            SaveOutcome::SkippedUnverified
-        );
+        assert_eq!(cards[0].save(&path).unwrap(), SaveOutcome::SkippedSnapshots);
         assert_eq!(saved().power_limit, None);
         assert_eq!(saved().freq_offset, Some(75));
         fs::write(&path, r#"{"sets":{"0":{"powerLimit":245000}}}"#).unwrap();
-        assert_eq!(
-            cards[0].save(&path).unwrap(),
-            SaveOutcome::SkippedUnverified
-        );
+        assert_eq!(cards[0].save(&path).unwrap(), SaveOutcome::SkippedSnapshots);
         assert_eq!(saved().power_limit, Some(245000));
         assert_eq!(saved().freq_offset, Some(75));
         cards[0].edit(POWER, 285000);
@@ -1404,6 +1408,113 @@ mod tests {
         let config: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(config.sets[&0].freq_offset, Some(125));
         assert_eq!(config.sets[&1].power_limit, Some(200000));
+    }
+
+    #[test]
+    fn explicitly_restoring_cached_clocks_resends_only_the_requested_pairs() {
+        let mut cards = [live_card(0)];
+        let card = &mut cards[0];
+        card.current[GPU_MIN..].copy_from_slice(&[Some(800), Some(2250), Some(2000), Some(8500)]);
+        card.revert();
+        for i in GPU_MIN..card.current.len() {
+            card.edit(i, card.current[i].unwrap());
+            assert_eq!(card.change_count(), 1);
+            let expected = if i < MEM_MIN {
+                Sets {
+                    min_clock: Some(800),
+                    max_clock: Some(2250),
+                    ..Default::default()
+                }
+            } else {
+                Sets {
+                    min_mem_clock: Some(2000),
+                    max_mem_clock: Some(8500),
+                    ..Default::default()
+                }
+            };
+            assert_eq!(parsed(card), expected);
+            card.revert();
+            assert_eq!(card.change_count(), 0);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("startup.json");
+        fs::write(&path, r#"{"sets":{"0":{"minClock":800,"maxClock":2250,"minMemClock":2000,"maxMemClock":8500}}}"#).unwrap();
+        card.load(&path).unwrap();
+        card.edit(TEMP, 75);
+        assert_eq!(
+            parsed(card),
+            Sets {
+                min_clock: Some(800),
+                max_clock: Some(2250),
+                min_mem_clock: Some(2000),
+                max_mem_clock: Some(8500),
+                target_temp: Some(75),
+                ..Default::default()
+            }
+        );
+        let submission = card.submission(None).0;
+        assert!(submission
+            .finish(&mut cards, Ok(child_result(1, &[ClockDomain::Core])), None)
+            .is_err());
+        assert_eq!(
+            parsed(&cards[0]),
+            Sets {
+                min_mem_clock: Some(2000),
+                max_mem_clock: Some(8500),
+                target_temp: Some(75),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn disabling_a_new_lock_cancels_the_edit_without_requesting_a_reset() {
+        let mut card = live_card(0);
+        for domain in [ClockDomain::Core, ClockDomain::Memory] {
+            card.toggle_clock(domain);
+            card.edit(domain.range().start, 900);
+            card.toggle_clock(domain);
+            assert_eq!(card.change_count(), 0);
+            assert_eq!(card.reset_domains(), None);
+            card.edit(CORE, 25);
+            assert_eq!(
+                parsed(&card),
+                Sets {
+                    freq_offset: Some(25),
+                    ..Default::default()
+                }
+            );
+            card.revert();
+        }
+    }
+
+    #[test]
+    fn non_writable_snapshots_are_omitted_without_overwriting_saved_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        let mut card = live_card(0);
+        card.ranges[POWER] = (0, 0);
+        card.ranges[TEMP] = (65, 80);
+        card.edit(CORE, 45);
+        assert_eq!(card.save(&path).unwrap(), SaveOutcome::SkippedSnapshots);
+        card.revert();
+        card.load(&path).unwrap();
+        let edits = parsed(&card);
+        assert_eq!(edits.freq_offset, Some(45));
+        assert_eq!(edits.power_limit, None);
+        assert_eq!(edits.target_temp, None);
+        fs::write(
+            &path,
+            r#"{"sets":{"0":{"powerLimit":245000,"targetTemp":75},"1":{"freqOffset":10}}}"#,
+        )
+        .unwrap();
+        card.save(&path).unwrap();
+        let config: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(config.sets[&0].power_limit, Some(245000));
+        assert_eq!(config.sets[&0].target_temp, Some(75));
+        assert_eq!(config.sets[&1].freq_offset, Some(10));
+        card.edit(POWER, 285000);
+        assert!(card.save(&path).is_err());
     }
 
     #[test]

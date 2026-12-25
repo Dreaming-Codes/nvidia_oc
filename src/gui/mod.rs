@@ -300,7 +300,9 @@ impl Tuner {
                 SaveOutcome::KeptExistingValues => {
                     "Saved. Kept settings missing from the draft.".into()
                 }
-                SaveOutcome::SkippedUnverified => "Saved. Skipped unverified values.".into(),
+                SaveOutcome::SkippedSnapshots => {
+                    "Saved. Skipped unavailable or unverified values.".into()
+                }
             })
         } else {
             card.load(&path).map(|_| format!("Loaded {name}"))
@@ -1055,14 +1057,7 @@ impl Tuner {
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let card = &mut this.cards[this.selected];
-                                if enabled {
-                                    card.draft[i] = None;
-                                    card.draft[i + 1] = None;
-                                } else {
-                                    card.draft[i] = Some(card.current[i].unwrap_or(0));
-                                    card.draft[i + 1] =
-                                        Some(card.current[i + 1].unwrap_or(card.ranges[i].1));
-                                }
+                                card.toggle_clock(domain);
                                 this.status.clear();
                                 this.input = None;
                                 cx.notify();
