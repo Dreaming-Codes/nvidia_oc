@@ -297,10 +297,7 @@ impl Card {
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let parent = fs::File::open(directory).map_err(|e| e.to_string())?;
-        parent
-            .try_lock()
-            .map_err(|e| format!("Cannot lock profile directory. Try saving again. {e}"))?;
+        let parent = ProfileDirectoryLock::acquire(directory)?;
         let original = read_profile(&path)?;
         let mut v = self.draft;
         let mut skipped_snapshots = false;
@@ -358,6 +355,7 @@ impl Card {
         }
         file.persist(path).map_err(|e| e.error.to_string())?;
         parent
+            .0
             .sync_all()
             .map_err(|e| format!("Profile replaced, but directory sync failed. {e}"))?;
         Ok(if skipped_snapshots {
@@ -454,6 +452,23 @@ impl Card {
             }
         }
         (submission, args)
+    }
+}
+
+struct ProfileDirectoryLock(fs::File);
+
+impl ProfileDirectoryLock {
+    fn acquire(directory: &Path) -> Result<Self, String> {
+        let file = fs::File::open(directory).map_err(|e| e.to_string())?;
+        file.try_lock()
+            .map_err(|e| format!("Cannot lock profile directory. Try saving again. {e}"))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ProfileDirectoryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -556,6 +571,7 @@ pub struct Submission {
 pub struct HelperOutput {
     status: Result<ExitStatus, String>,
     stdout: Vec<u8>,
+    stdout_complete: bool,
     stderr: Vec<u8>,
 }
 
@@ -572,10 +588,10 @@ impl Submission {
             .find(|c| c.index == self.index)
             .ok_or_else(|| format!("GPU {} is no longer available.", self.index))?;
         let success = output.status.as_ref().is_ok_and(ExitStatus::success);
-        let mut pending = if output.status.is_err() {
-            self.requested
-        } else {
+        let mut pending = if output.stdout_complete {
             HashSet::new()
+        } else {
+            self.requested
         };
         let mut cleared = false;
         for line in output.stdout.split(|byte| *byte == b'\n') {
@@ -674,12 +690,8 @@ impl Submission {
 fn apply_command(
     exe: &Path,
     auth: Option<AuthHelper>,
-    root: bool,
     available: impl Fn(&str) -> bool,
 ) -> Result<Command, String> {
-    if root {
-        return Ok(Command::new(exe));
-    }
     let helper = match auth {
         Some(AuthHelper::Pkexec) => "pkexec",
         Some(AuthHelper::Sudo) => "sudo",
@@ -803,6 +815,7 @@ fn helper_output(
     HelperOutput {
         status,
         stdout,
+        stdout_complete: read.is_ok(),
         stderr: stderr.unwrap_or_default(),
     }
 }
@@ -819,9 +832,7 @@ pub fn apply(
     cancel: ApplyCancel,
 ) -> Result<HelperOutput, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut command = apply_command(&exe, auth, sudo2::running_as_root(), |name| {
-        which::which(name).is_ok()
-    })?;
+    let mut command = apply_command(&exe, auth, |name| which::which(name).is_ok())?;
     command.args(args);
     run_helper(command, cancel)
 }
@@ -971,7 +982,7 @@ mod tests {
             };
             for clear in [None, Some(ClockDomain::Core), Some(ClockDomain::Memory)] {
                 let (_, args) = card.submission(clear);
-                let mut cmd = apply_command(exe, auth, false, |_| true).unwrap();
+                let mut cmd = apply_command(exe, auth, |_| true).unwrap();
                 cmd.args(&args);
                 assert_eq!(cmd.get_program(), helper);
                 let mut tokens = cmd.get_args();
@@ -988,18 +999,12 @@ mod tests {
         let exe = Path::new("/opt/nvidia_oc");
         let helpers = ["pkexec", "sudo", "doas"];
         for (i, helper) in helpers.iter().enumerate() {
-            let cmd = apply_command(exe, None, false, |name| helpers[i..].contains(&name)).unwrap();
+            let cmd = apply_command(exe, None, |name| helpers[i..].contains(&name)).unwrap();
             assert_eq!(cmd.get_program(), *helper);
         }
-        assert!(apply_command(exe, None, false, |_| false).is_err());
+        assert!(apply_command(exe, None, |_| false).is_err());
         assert_eq!(
-            apply_command(exe, None, true, |_| true)
-                .unwrap()
-                .get_program(),
-            exe
-        );
-        assert_eq!(
-            apply_command(exe, Some(AuthHelper::Pkexec), false, |_| false)
+            apply_command(exe, Some(AuthHelper::Pkexec), |_| false)
                 .unwrap()
                 .get_program(),
             "pkexec"
@@ -1049,6 +1054,7 @@ mod tests {
         HelperOutput {
             status: Ok(ExitStatus::from_raw(code << 8)),
             stdout,
+            stdout_complete: true,
             stderr: b"Failed to apply a later setting".to_vec(),
         }
     }
@@ -1102,6 +1108,38 @@ mod tests {
     }
 
     #[test]
+    fn complete_stdout_preserves_unstarted_writes_on_stderr_or_wait_failure() {
+        let domain = ClockDomain::Core;
+        let known = [Some(800), Some(2250)];
+        for wait_failed in [false, true] {
+            let mut cards = [live_card(0)];
+            let card = &mut cards[0];
+            card.current[domain.range()].copy_from_slice(&known);
+            card.revert();
+            card.edit(GPU_MIN, 900);
+            card.edit(POWER, 220000);
+            let (status, stderr) = if wait_failed {
+                (Err(io::Error::other("wait failed")), Ok(vec![]))
+            } else {
+                (
+                    Ok(ExitStatus::from_raw(1 << 8)),
+                    Err(io::Error::other("stderr failed")),
+                )
+            };
+            let output = helper_output("helper", status, vec![], Ok(0), stderr);
+            let error = output.status.clone().unwrap_err();
+            let submission = card.submission(None).0;
+            assert_eq!(submission.finish(&mut cards, Ok(output), None), Err(error));
+            let card = &mut cards[0];
+            assert!(card.unconfirmed.is_empty());
+            assert!(!card.unverified(POWER));
+            assert_eq!(card.draft[GPU_MIN], Some(900));
+            card.revert();
+            assert_eq!(card.draft[domain.range()], known);
+        }
+    }
+
+    #[test]
     fn truncated_stdout_keeps_completed_reports_and_marks_only_unknown_requests() {
         let mut cards = [live_card(0)];
         let card = &mut cards[0];
@@ -1141,7 +1179,7 @@ mod tests {
             let reports = if confirmed {
                 child_result(0, &[domain]).stdout
             } else {
-                vec![]
+                reported_result(1, [WriteReport::Started(Setting::Clock(domain))]).stdout
             };
             let output = helper_output(
                 "helper",
@@ -1757,8 +1795,7 @@ mod tests {
         assert!(card.save(&link).is_err());
         assert!(link.is_symlink());
         live_card(0).save(&target).unwrap();
-        let lock = fs::File::open(&profiles).unwrap();
-        lock.lock().unwrap();
+        let lock = ProfileDirectoryLock::acquire(&profiles).unwrap();
         assert!(card.save(&link).is_err());
         drop(lock);
         card.save(&link).unwrap();
@@ -1772,8 +1809,8 @@ mod tests {
     fn competing_save_preserves_the_first_writers_changes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
-        let lock = fs::File::open(dir.path()).unwrap();
-        lock.lock().unwrap();
+        let lock = ProfileDirectoryLock::acquire(dir.path()).unwrap();
+        let _inherited = lock.0.try_clone().unwrap();
         let card = live_card(1);
         assert!(card.save(&path).is_err());
         assert!(!path.exists());

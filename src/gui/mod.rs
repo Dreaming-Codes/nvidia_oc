@@ -13,12 +13,18 @@ use gpui::{
 use instruments::{dial, icon, logo, trace};
 use model::*;
 use nvml_wrapper::Nvml;
+use rustix::process::{getegid, geteuid, getgid, getuid};
 use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
 
 const PANEL: u32 = 0x11292f;
 const SUBTLE: u32 = 0xaac2c6;
 const MINT: u32 = 0x66ecd0;
 pub fn run(demo: bool, file: Option<PathBuf>, auth: Option<AuthHelper>) {
+    let uid = getuid();
+    if uid.is_root() || uid != geteuid() || getgid() != getegid() {
+        eprintln!("Run the desktop as a regular user. Apply and Clear lock request authorization separately.");
+        std::process::exit(1);
+    }
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {

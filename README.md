@@ -14,7 +14,7 @@ Build with stable Rust, pkg-config, the development libraries for Fontconfig, XC
 cargo run --features gui -- gui
 ```
 
-Run the desktop app as a regular user. For **Apply changes** and **Clear lock…**, the app looks for `pkexec` (PolicyKit), then `sudo`, then `doas` and starts the first helper it finds.
+Run the desktop app as a regular user. Both live and demo modes refuse to start as root or when real and effective user or group IDs differ. Profile and theme files are written as your user. For **Apply changes** and **Clear lock…**, the app looks for `pkexec` (PolicyKit), then `sudo`, then `doas` and starts the first helper it finds.
 
 To choose an approved helper for the session, launch the GUI from a terminal with `--auth sudo`, `--auth doas` or `--auth pkexec`. For example, run `cargo run --features gui -- gui --auth doas` to use `doas` even when `pkexec` is installed. Keep the terminal open for `sudo` or `doas` prompts. If the selected helper is missing or denies a request, the app stops that request without trying another helper.
 
