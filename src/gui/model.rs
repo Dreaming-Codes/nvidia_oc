@@ -5,7 +5,7 @@ use nvml_wrapper::{
 };
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -200,8 +200,9 @@ impl Card {
         Ok(())
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
+    pub fn save(&self, requested: &Path) -> Result<(), String> {
         self.validate(self.draft)?;
+        let path = profile_destination(requested)?;
         let directory = path
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
@@ -209,7 +210,7 @@ impl Card {
         let lock = fs::File::open(directory).map_err(|e| e.to_string())?;
         lock.try_lock()
             .map_err(|e| format!("Cannot lock profile directory. Try saving again. {e}"))?;
-        let original = read_profile(path)?;
+        let original = read_profile(&path)?;
         let mut doc = match &original {
             Some(data) => {
                 self.profile_entry(data)?;
@@ -234,7 +235,7 @@ impl Card {
         doc["sets"][self.index.to_string()] = entry;
         let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut file, &doc).map_err(|e| e.to_string())?;
-        if read_profile(path)? != original {
+        if profile_destination(requested)? != path || read_profile(&path)? != original {
             return Err("The profile changed during save. Reload it and try again.".into());
         }
         file.persist(path).map_err(|e| e.error.to_string())?;
@@ -285,6 +286,14 @@ impl Card {
     }
 }
 
+fn profile_destination(path: &Path) -> Result<PathBuf, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::canonicalize(path).map_err(|e| format!("Cannot resolve profile. {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path.to_owned()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn read_profile(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match fs::read(path) {
         Ok(data) => Ok(Some(data)),
@@ -324,7 +333,9 @@ impl Submission {
             }
         }
         if let Some(readback) = readback {
-            card.current[..GPU_MIN].copy_from_slice(&readback[..GPU_MIN]);
+            for (known, measured) in card.current[..GPU_MIN].iter_mut().zip(readback) {
+                *known = measured.or(*known);
+            }
         }
         if success {
             if card.draft == self.draft {
@@ -496,6 +507,58 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_readback_preserves_applied_settings_in_saved_profile() {
+        let mut card = demo_card(0);
+        card.draft[CORE] = Some(75);
+        let mut readback = card.current;
+        readback[CORE] = None;
+        readback[TEMP] = Some(78);
+        Submission {
+            index: 0,
+            draft: card.draft,
+        }
+        .finish(
+            std::slice::from_mut(&mut card),
+            Ok(child_result(0, &[])),
+            Some(readback),
+        )
+        .unwrap();
+        assert_eq!(card.current[CORE], Some(75));
+        assert_eq!(card.current[TEMP], Some(78));
+        assert_eq!(card.draft, card.current);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        card.save(&path).unwrap();
+        let mut loaded = demo_card(0);
+        loaded.load(&path).unwrap();
+        assert_eq!(loaded.draft, card.current);
+    }
+
+    #[test]
+    fn incomplete_readback_after_failure_allows_retry() {
+        let mut card = demo_card(0);
+        card.draft[CORE] = Some(75);
+        card.draft[MEMORY] = Some(200);
+        let mut readback = card.current;
+        readback[CORE] = Some(75);
+        readback[MEMORY] = None;
+        let result = Submission {
+            index: 0,
+            draft: card.draft,
+        }
+        .finish(
+            std::slice::from_mut(&mut card),
+            Ok(child_result(1, &[])),
+            Some(readback),
+        );
+        assert!(result.is_err());
+        assert_eq!(card.current[MEMORY], Some(0));
+        card.validate(card.draft).unwrap();
+        assert_eq!(parsed(&card).freq_offset, None);
+        assert_eq!(parsed(&card).mem_offset, Some(200));
+    }
+
+    #[test]
     fn failed_memory_lock_leaves_successful_core_lock_releasable() {
         let mut cards = [demo_card(0)];
         cards[0].draft[GPU_MIN..].copy_from_slice(&[Some(900), Some(2200), Some(2000), Some(8500)]);
@@ -548,6 +611,29 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn saving_through_a_link_locks_and_updates_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles");
+        fs::create_dir(&profiles).unwrap();
+        let target = profiles.join("startup.json");
+        let link = dir.path().join("profile.json");
+        std::os::unix::fs::symlink("profiles/startup.json", &link).unwrap();
+        let card = demo_card(1);
+        assert!(card.save(&link).is_err());
+        assert!(link.is_symlink());
+        demo_card(0).save(&target).unwrap();
+        let lock = fs::File::open(&profiles).unwrap();
+        lock.lock().unwrap();
+        assert!(card.save(&link).is_err());
+        drop(lock);
+        card.save(&link).unwrap();
+        assert!(link.is_symlink());
+        let config: Config = serde_json::from_slice(&fs::read(target).unwrap()).unwrap();
+        assert_eq!(config.sets[&0].power_limit, Some(285000));
+        assert_eq!(config.sets[&1].power_limit, Some(200000));
     }
 
     #[test]

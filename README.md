@@ -6,9 +6,9 @@ NVIDIA_OC tunes NVIDIA GPUs on Linux using NVML. It includes a command-line tool
 
 [![NVIDIA_OC in dark mode with live graphs and four pending tuning changes](docs/tuning.png)](docs/walkthrough.mp4?raw=true)
 
-[Watch the 52-second walkthrough](docs/walkthrough.mp4?raw=true) to see both themes, clock locks, GPU switching and JSON profiles in demo mode.
+[Watch the 55-second walkthrough](docs/walkthrough.mp4?raw=true) to see both themes, clock locks, keyboard confirmation, GPU switching and JSON profiles in demo mode.
 
-Build with stable Rust, pkg-config, the development libraries for XCB, xkbcommon and xkbcommon-x11, and a Vulkan-capable graphics stack. On NixOS, run `nix-shell` in the repository first.
+Build with stable Rust, pkg-config, the development libraries for Fontconfig, XCB, xkbcommon and xkbcommon-x11, and a Vulkan-capable graphics stack. On NixOS, run `nix-shell` in the repository first.
 
 ```bash
 cargo run --features gui -- gui
@@ -25,6 +25,8 @@ To explore the controls with two simulated GPUs and no hardware access, run
 - **Save** writes the draft to a JSON profile and preserves other GPU entries. **Load** stages the selected GPU's settings for review. To use one file without a desktop file picker, run `cargo run --features gui -- --file ./profile.json gui`.
 
 Driver support varies. A reported range does not guarantee stability. Make small changes and check the result. NVML applies settings in sequence, so a failed operation can leave earlier changes in place. After a partial failure, **Revert** discards the remaining edits and keeps successful clock changes visible. You can then clear those locks separately.
+
+The app stays open while Apply runs. If a session ends with a lock still active, check which GPU and clock you want to reset. For GPU 0, run `nvidia_oc set --index 0 --reset-clock` for the core or `nvidia_oc set --index 0 --reset-mem-clock` for memory. Each command clears the current lock, including one set by another app.
 
 ## Command-line example
 

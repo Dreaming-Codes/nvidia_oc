@@ -6,8 +6,8 @@ use theme::{Palette, Theme};
 
 use gpui::{
     div, prelude::*, px, relative, rgb, size, App, Bounds, Context, Div, FocusHandle, FontWeight,
-    MouseButton, PathPromptOptions, Pixels, PromptButton, PromptLevel, QuitMode, Stateful,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    MouseButton, PathPromptOptions, Pixels, QuitMode, Stateful, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
 };
 use instruments::{dial, icon, logo, trace};
 use model::*;
@@ -69,13 +69,21 @@ fn button(id: &'static str, colors: &'static Palette) -> Stateful<Div> {
         .text_size(px(14.))
         .font_weight(FontWeight::MEDIUM)
         .hover(move |d| {
-            d.bg(rgb(if matches!(id, "apply" | "retry") {
+            d.bg(rgb(if matches!(id, "apply" | "retry" | "confirm-reset") {
                 colors.primary_hover
             } else {
                 colors.hover
             }))
         })
         .focus_visible(|d| d.border_color(rgb(0x229ce3)))
+}
+
+#[derive(PartialEq, Eq)]
+enum Activity {
+    Idle,
+    PickingFile,
+    Confirming(&'static str),
+    Applying,
 }
 
 struct Tuner {
@@ -89,7 +97,9 @@ struct Tuner {
     tick: u32,
     locks: bool,
     menu: bool,
-    busy: bool,
+    activity: Activity,
+    reset_buttons: [FocusHandle; 2],
+    apply_button: FocusHandle,
     status: String,
     error: bool,
     focus: FocusHandle,
@@ -103,6 +113,19 @@ impl Tuner {
     fn new(demo: bool, file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let tuner = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            tuner
+                .update(cx, |this, cx| {
+                    if this.activity == Activity::Applying {
+                        this.report(Ok("Wait for Apply to finish before closing.".into()));
+                        cx.notify();
+                        return false;
+                    }
+                    true
+                })
+                .unwrap_or(true)
+        });
         let mut this = Self {
             theme: Theme::load(window.appearance()),
             demo,
@@ -114,7 +137,9 @@ impl Tuner {
             history: vec![],
             locks: false,
             menu: false,
-            busy: false,
+            activity: Activity::Idle,
+            reset_buttons: std::array::from_fn(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
+            apply_button: cx.focus_handle().tab_index(0).tab_stop(true),
             status: String::new(),
             error: false,
             focus,
@@ -174,7 +199,7 @@ impl Tuner {
     }
 
     fn select(&mut self, i: usize) {
-        if self.busy {
+        if self.activity != Activity::Idle {
             return;
         }
         self.selected = i;
@@ -206,7 +231,7 @@ impl Tuner {
     }
 
     fn profile(&mut self, save: bool, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.activity != Activity::Idle {
             return;
         }
         self.commit_input();
@@ -216,7 +241,7 @@ impl Tuner {
             return;
         }
         self.menu = false;
-        self.busy = true;
+        self.activity = Activity::PickingFile;
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| ".".into());
@@ -239,7 +264,7 @@ impl Tuner {
                     .map(|result| result.map(|v| v.and_then(|mut paths| paths.pop())))
             };
             let _ = this.update(cx, |this, cx| {
-                this.busy = false;
+                this.activity = Activity::Idle;
                 match result {
                     Ok(Ok(Some(path))) => this.use_file(save, path),
                     Ok(Ok(None)) => (),
@@ -271,7 +296,7 @@ impl Tuner {
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.activity != Activity::Idle {
             return;
         }
         self.commit_input();
@@ -282,53 +307,116 @@ impl Tuner {
         }
         if let Err(e) = card.validate(card.draft) {
             self.report(Err(e));
-        } else if self.demo {
-            card.current = card.draft;
-            self.report(Ok("Applied in demo mode".into()));
+        } else if let Some(domains) = card.reset_domains() {
+            self.activity = Activity::Confirming(domains);
+            self.dragging = None;
+            window.focus(&self.reset_buttons[0], cx);
         } else {
-            let submission = Submission {
-                index: card.index,
-                draft: card.draft,
-            };
-            let args = card.args();
-            let confirmation = card.reset_domains().map(|domains| {
-                window.prompt(
-                    PromptLevel::Warning,
-                    &format!("Clear GPU {}’s current {domains}?", card.index),
-                    Some("This clears the current lock even if another app set it. Other pending changes will also be applied."),
-                    &[PromptButton::cancel("Cancel"), PromptButton::ok("Clear and apply")],
-                    cx,
-                )
-            });
-            self.busy = true;
-            self.report(Ok("Applying changes…".into()));
-            cx.spawn(async move |this, cx| {
-                if let Some(answer) = confirmation {
-                    if !matches!(answer.await, Ok(1)) {
-                        let _ = this.update(cx, |this, cx| {
-                            this.busy = false;
-                            this.status.clear();
-                            cx.notify();
-                        });
-                        return;
-                    }
-                }
-                let result = cx.background_spawn(async move { model::apply(args) }).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.busy = false;
-                    let readback = this
-                        .nvml
-                        .as_ref()
-                        .and_then(|n| n.device_by_index(submission.index).ok())
-                        .map(|gpu| Card::read(submission.index, gpu).current);
-                    let status = submission.finish(&mut this.cards, result, readback);
-                    this.report(status);
-                    cx.notify();
-                });
-            })
-            .detach();
+            self.submit(cx);
         }
         cx.notify();
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let card = &mut self.cards[self.selected];
+        if self.demo {
+            card.current = card.draft;
+            self.report(Ok("Applied in demo mode".into()));
+            return;
+        }
+        let submission = Submission {
+            index: card.index,
+            draft: card.draft,
+        };
+        let args = card.args();
+        self.activity = Activity::Applying;
+        self.report(Ok("Applying changes…".into()));
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { model::apply(args) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.activity = Activity::Idle;
+                let readback = this
+                    .nvml
+                    .as_ref()
+                    .and_then(|n| n.device_by_index(submission.index).ok())
+                    .map(|gpu| Card::read(submission.index, gpu).current);
+                let status = submission.finish(&mut this.cards, result, readback);
+                this.report(status);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn answer_reset(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.activity, Activity::Confirming(_)) {
+            return;
+        }
+        self.activity = Activity::Idle;
+        window.focus(&self.apply_button, cx);
+        if clear {
+            self.submit(cx);
+        }
+        cx.notify();
+    }
+
+    fn reset_dialog(&self, domains: &str, cx: &mut Context<Self>) -> Div {
+        let colors = self.theme.colors();
+        let index = self.cards[self.selected].index;
+        let warning = if self.demo {
+            "This clears the simulated lock and applies all pending changes in demo mode."
+        } else {
+            "This clears the current lock even if another app set it. Other pending changes will also be applied."
+        };
+        row()
+            .absolute()
+            .size_full()
+            .occlude()
+            .justify_center()
+            .bg(rgb(PANEL).alpha(0.6))
+            .child(
+                div()
+                    .w(px(480.))
+                    .p_6()
+                    .rounded_xl()
+                    .shadow_lg()
+                    .bg(rgb(colors.field))
+                    .child(
+                        label(format!("Clear GPU {index}’s {domains}?"), 19., colors.text)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        label(warning, 15., colors.muted)
+                            .mt_3()
+                            .line_height(px(22.)),
+                    )
+                    .child(
+                        row()
+                            .mt_6()
+                            .justify_end()
+                            .gap_3()
+                            .child(
+                                button("cancel-reset", colors)
+                                    .track_focus(&self.reset_buttons[0])
+                                    .focus(|d| d.border_color(rgb(0x229ce3)))
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.answer_reset(false, window, cx)
+                                    })),
+                            )
+                            .child(
+                                button("confirm-reset", colors)
+                                    .track_focus(&self.reset_buttons[1])
+                                    .focus(|d| d.border_color(rgb(0x229ce3)))
+                                    .bg(rgb(colors.accent))
+                                    .text_color(rgb(colors.on_accent))
+                                    .child("Clear and apply")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.answer_reset(true, window, cx)
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     fn set(&mut self, i: usize, n: i64) {
@@ -487,18 +575,21 @@ impl Tuner {
                             .flex_1()
                             .truncate(),
                     )
-                    .when(self.cards.len() > 1 && !self.busy, |d| {
-                        d.cursor_pointer()
-                            .tab_index(0)
-                            .hover(|d| d.bg(rgb(0x2d5159)))
-                            .focus_visible(|d| d.bg(rgb(0x2d5159)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu = !this.menu;
-                                cx.notify();
-                            }))
-                            .child(icon("down", SUBTLE))
-                    })
-                    .when(self.menu && !self.busy, |d| {
+                    .when(
+                        self.cards.len() > 1 && self.activity == Activity::Idle,
+                        |d| {
+                            d.cursor_pointer()
+                                .tab_index(0)
+                                .hover(|d| d.bg(rgb(0x2d5159)))
+                                .focus_visible(|d| d.bg(rgb(0x2d5159)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.menu = !this.menu;
+                                    cx.notify();
+                                }))
+                                .child(icon("down", SUBTLE))
+                        },
+                    )
+                    .when(self.menu && self.activity == Activity::Idle, |d| {
                         d.child(gpui::deferred(
                             div()
                                 .absolute()
@@ -976,6 +1067,7 @@ impl Tuner {
             )
             .child(
                 button("apply", colors)
+                    .track_focus(&self.apply_button)
                     .h(px(44.))
                     .px(px(18.))
                     .bg(rgb(colors.accent))
@@ -1002,10 +1094,25 @@ impl Render for Tuner {
             .font_family("Inter")
             .text_color(rgb(colors.text))
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(|this, _, _, cx| {
-                if this.busy {
-                    cx.stop_propagation();
+            .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                match this.activity {
+                    Activity::Idle => return,
+                    Activity::Confirming(_) => match e.keystroke.key.as_str() {
+                        "escape" => this.answer_reset(false, window, cx),
+                        "tab" | "left" | "right" | "up" | "down" => {
+                            let next = usize::from(this.reset_buttons[0].is_focused(window));
+                            window.focus(&this.reset_buttons[next], cx);
+                        }
+                        "enter" | "space"
+                            if this.reset_buttons.iter().any(|b| b.is_focused(window)) =>
+                        {
+                            return
+                        }
+                        _ => (),
+                    },
+                    _ => (),
                 }
+                cx.stop_propagation();
             }))
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 match e.keystroke.key.as_str() {
@@ -1092,14 +1199,16 @@ impl Render for Tuner {
         )
         .child(self.monitor(cx))
         .child(controls)
-        .when(self.busy, |d| {
-            d.child(
+        .map(|root| match self.activity {
+            Activity::Idle => root,
+            Activity::Confirming(domains) => root.child(self.reset_dialog(domains, cx)),
+            _ => root.child(
                 div()
                     .absolute()
                     .size_full()
                     .occlude()
                     .bg(rgb(PANEL).alpha(0.12)),
-            )
+            ),
         })
     }
 }
