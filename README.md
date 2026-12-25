@@ -17,6 +17,8 @@ cargo run --features gui -- gui
 To explore the controls with two simulated GPUs and no hardware access, run
 `cargo run --features gui -- gui --demo`.
 
+Demo mode saves separate JSON profiles under a top-level `demo` key. The file picker suggests `nvidia_oc.demo.json`. Demo mode refuses to load or overwrite a live profile, including one selected with `--file`. The live desktop and startup CLI reject demo profiles. Use a separate path for each mode.
+
 - Use the moon or sun in the toolbar to switch themes. The app starts with your desktop appearance and saves your choice separately from GPU profiles in `$XDG_CONFIG_HOME/nvidia_oc/theme` (by default `~/.config/nvidia_oc/theme`).
 - Select a GPU to see its temperature, clocks, power draw and load. Each GPU keeps its own draft.
 - Drag a slider or click its value and type a number. Press Enter to accept, Escape to cancel or use the arrow keys for fine adjustments. Power is shown in watts and stored in milliwatts.
@@ -28,7 +30,9 @@ Save checks the combined clock ranges before replacing the file. If the driver c
 
 Save follows symbolic links and preserves the existing file’s owner, group, permissions and POSIX access ACL. If it cannot preserve those settings, the replacement would change the SELinux label, or the file has multiple hard links, choose a separate file. The app uses an advisory directory lock and rechecks the profile before replacing it. Only writers that honor the same lock are serialized. Avoid editing the file in another tool during a save because a change after the final check can be overwritten.
 
-Driver support varies. A reported range does not guarantee stability. Make small changes and check the result. NVML applies settings in sequence, so a failed operation can leave earlier changes in place. After a partial failure, **Revert** discards pending edits and keeps confirmed clock changes visible. If the CLI stops during a clock change, **Lock unverified** stays visible for that clock even after **Revert**. Verify the GPU and either apply the desired range again or use **Clear lock…** after reverting the draft.
+Driver support varies. A reported range does not guarantee stability. Make small changes and check the result. NVML applies settings in sequence, so a failed operation can leave earlier changes in place. After a partial failure, **Revert** discards pending edits and keeps confirmed changes visible. The app uses the driver’s readback when available and keeps the last confirmed write otherwise.
+
+If the CLI stops during an offset, power or temperature change and the driver cannot read it back, the app marks the value **Unverified**. To restore a setting, enter the desired value and apply it, even if it matches the displayed value. For clocks, **Lock unverified** stays visible after **Revert**. Verify the GPU and either apply the desired range again or use **Clear lock…** after reverting the draft.
 
 The app stays open while Apply runs. If a session ends with a lock still active, reopen **Clock locks**, verify the GPU and choose **Clear lock…** beside the affected clock. This leaves pending edits unapplied. From the CLI, for GPU 0, run `nvidia_oc set --index 0 --reset-clock` for the core or `nvidia_oc set --index 0 --reset-mem-clock` for memory. Both interfaces clear the current lock, including one set by another app.
 

@@ -48,7 +48,7 @@ enum Commands {
         index: u32,
 
         #[arg(long, hide = true)]
-        report_clocks: bool,
+        report_writes: bool,
 
         #[command(flatten)]
         sets: Sets,
@@ -73,25 +73,39 @@ enum ClockDomain {
     Memory,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
-enum ClockReport {
-    Started(ClockDomain),
-    Applied(ClockDomain),
-    Rejected(ClockDomain),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
+enum Scalar {
+    CoreOffset,
+    MemoryOffset,
+    PowerLimit,
+    TargetTemperature,
 }
 
-impl ClockDomain {
-    fn write(
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
+enum Setting {
+    Scalar(Scalar),
+    Clock(ClockDomain),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+enum WriteReport {
+    Started(Setting),
+    Applied(Setting),
+    Rejected(Setting),
+}
+
+impl Setting {
+    fn write<E>(
         self,
-        report: &mut impl FnMut(ClockReport),
-        change: impl FnOnce() -> Result<(), NvmlError>,
-    ) -> Result<(), NvmlError> {
-        report(ClockReport::Started(self));
+        report: &mut impl FnMut(WriteReport),
+        change: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        report(WriteReport::Started(self));
         let result = change();
         report(if result.is_ok() {
-            ClockReport::Applied(self)
+            WriteReport::Applied(self)
         } else {
-            ClockReport::Rejected(self)
+            WriteReport::Rejected(self)
         });
         result
     }
@@ -167,7 +181,7 @@ impl Sets {
         Ok(())
     }
 
-    fn apply(&self, device: &mut Device, mut report: impl FnMut(ClockReport)) {
+    fn apply(&self, device: &mut Device, mut report: impl FnMut(WriteReport)) {
         if self.p0_only {
             p0::apply(device, self.freq_offset, self.mem_offset)
                 .unwrap_or_else(|error| panic!("Failed to apply P0 offsets: {error}"));
@@ -175,19 +189,21 @@ impl Sets {
         }
 
         if let Some(freq_offset) = self.freq_offset {
-            device
-                .set_gpc_clock_vf_offset(freq_offset)
+            Setting::Scalar(Scalar::CoreOffset)
+                .write(&mut report, || device.set_gpc_clock_vf_offset(freq_offset))
                 .expect("Failed to set GPU frequency offset");
         }
 
         if let Some(mem_offset) = self.mem_offset {
-            device
-                .set_mem_clock_vf_offset(mem_offset)
+            Setting::Scalar(Scalar::MemoryOffset)
+                .write(&mut report, || device.set_mem_clock_vf_offset(mem_offset))
                 .expect("Failed to set GPU memory frequency offset");
         }
 
         if let Some(limit) = self.power_limit {
-            if let Err(e) = device.set_power_management_limit(limit) {
+            if let Err(e) = Setting::Scalar(Scalar::PowerLimit)
+                .write(&mut report, || device.set_power_management_limit(limit))
+            {
                 match e {
                     NvmlError::InvalidArg => {
                         let mut error_msg = format!(
@@ -211,7 +227,7 @@ impl Sets {
         }
 
         if let (Some(min_clock), Some(max_clock)) = (self.min_clock, self.max_clock) {
-            ClockDomain::Core
+            Setting::Clock(ClockDomain::Core)
                 .write(&mut report, || {
                     device.set_gpu_locked_clocks(
                         nvml_wrapper::enums::device::GpuLockedClocksSetting::Numeric {
@@ -225,7 +241,7 @@ impl Sets {
 
         if let (Some(min_mem_clock), Some(max_mem_clock)) = (self.min_mem_clock, self.max_mem_clock)
         {
-            ClockDomain::Memory
+            Setting::Clock(ClockDomain::Memory)
                 .write(&mut report, || {
                     device.set_mem_locked_clocks(min_mem_clock, max_mem_clock)
                 })
@@ -233,17 +249,19 @@ impl Sets {
         }
 
         if self.reset_clock {
-            ClockDomain::Core
+            Setting::Clock(ClockDomain::Core)
                 .write(&mut report, || device.reset_gpu_locked_clocks())
                 .expect("Failed to release GPU clocks");
         }
         if self.reset_mem_clock {
-            ClockDomain::Memory
+            Setting::Clock(ClockDomain::Memory)
                 .write(&mut report, || device.reset_mem_locked_clocks())
                 .expect("Failed to release memory clocks");
         }
         if let Some(target_temp) = self.target_temp {
-            if let Err(e) = set_acoustic_temperature(device, target_temp) {
+            if let Err(e) = Setting::Scalar(Scalar::TargetTemperature).write(&mut report, || {
+                set_acoustic_temperature(device, target_temp)
+            }) {
                 let (min, max) = get_acoustic_temperature_range(device);
                 let mut error_msg = format!(
                     "Failed to set target temperature: {}°C - {}",
@@ -273,7 +291,7 @@ fn main() {
         Some(Commands::Set {
             index,
             sets,
-            report_clocks,
+            report_writes,
         }) => {
             if let Err(message) = sets.validate() {
                 clap::Error::raw(
@@ -294,14 +312,14 @@ fn main() {
             let mut device = nvml.device_by_index(*index).expect("Failed to get GPU");
 
             sets.apply(&mut device, |report| {
-                if *report_clocks {
+                if *report_writes {
                     let mut out = io::stdout().lock();
                     writeln!(out, "{}", serde_json::to_string(&report).unwrap())
                         .and_then(|_| out.flush())
-                        .expect("Failed to report clock change");
+                        .expect("Failed to report GPU setting");
                 }
             });
-            if !report_clocks {
+            if !report_writes {
                 println!("Successfully set GPU parameters.");
             }
         }
@@ -525,29 +543,37 @@ mod tests {
     }
 
     #[test]
-    fn clock_reports_bracket_each_driver_call() {
+    fn write_reports_bracket_each_driver_call() {
         use std::cell::RefCell;
-        let domain = ClockDomain::Core;
-        for success in [true, false] {
-            let reports = RefCell::new(Vec::new());
-            let result = domain.write(&mut |event| reports.borrow_mut().push(event), || {
-                assert_eq!(*reports.borrow(), [ClockReport::Started(domain)]);
-                if success {
-                    Ok(())
+        for setting in [
+            Setting::Clock(ClockDomain::Core),
+            Setting::Clock(ClockDomain::Memory),
+            Setting::Scalar(Scalar::CoreOffset),
+            Setting::Scalar(Scalar::MemoryOffset),
+            Setting::Scalar(Scalar::PowerLimit),
+            Setting::Scalar(Scalar::TargetTemperature),
+        ] {
+            for success in [true, false] {
+                let reports = RefCell::new(Vec::new());
+                let result = setting.write(&mut |event| reports.borrow_mut().push(event), || {
+                    assert_eq!(*reports.borrow(), [WriteReport::Started(setting)]);
+                    if success {
+                        Ok(())
+                    } else {
+                        Err(NvmlError::InvalidArg)
+                    }
+                });
+                assert_eq!(result.is_ok(), success);
+                let expected = if success {
+                    WriteReport::Applied(setting)
                 } else {
-                    Err(NvmlError::InvalidArg)
-                }
-            });
-            assert_eq!(result.is_ok(), success);
-            let expected = if success {
-                ClockReport::Applied(domain)
-            } else {
-                ClockReport::Rejected(domain)
-            };
-            assert_eq!(
-                reports.into_inner(),
-                [ClockReport::Started(domain), expected]
-            );
+                    WriteReport::Rejected(setting)
+                };
+                assert_eq!(
+                    reports.into_inner(),
+                    [WriteReport::Started(setting), expected]
+                );
+            }
         }
     }
 

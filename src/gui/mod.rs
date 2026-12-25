@@ -252,7 +252,12 @@ impl Tuner {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| ".".into());
-        let save_prompt = save.then(|| cx.prompt_for_new_path(&home, Some("nvidia_oc.json")));
+        let filename = if self.demo {
+            "nvidia_oc.demo.json"
+        } else {
+            "nvidia_oc.json"
+        };
+        let save_prompt = save.then(|| cx.prompt_for_new_path(&home, Some(filename)));
         let load_prompt = (!save).then(|| {
             cx.prompt_for_paths(PathPromptOptions {
                 files: true,
@@ -309,7 +314,7 @@ impl Tuner {
         self.commit_input();
         self.menu = false;
         let card = &mut self.cards[self.selected];
-        if card.draft == card.current {
+        if card.change_count() == 0 {
             return;
         }
         if let Err(e) = card.validate(card.draft) {
@@ -461,7 +466,7 @@ impl Tuner {
     fn set(&mut self, i: usize, n: i64) {
         let card = &mut self.cards[self.selected];
         let (lo, hi) = card.ranges[i];
-        card.draft[i] = Some(n.clamp(lo, hi));
+        card.edit(i, n.clamp(lo, hi));
         self.status.clear();
         self.input = None;
     }
@@ -796,7 +801,7 @@ impl Tuner {
         let pos = fraction(value).clamp(0., 1.);
         let start = fraction(0i64.max(lo)).min(pos);
         let end = fraction(0i64.max(lo)).max(pos);
-        let changed = card.draft[i] != card.current[i];
+        let changed = card.changed(i);
         let bounds = self.tracks[i].clone();
         let field = &self.fields[i];
         let typed = self.input.as_ref().filter(|(index, _)| *index == i);
@@ -828,6 +833,9 @@ impl Tuner {
                     )
                     .when(changed, |d| {
                         d.child(div().size(px(6.)).rounded_full().bg(rgb(colors.accent)))
+                    })
+                    .when(card.unverified(i), |d| {
+                        d.child(label("Unverified", 13., colors.error))
                     }),
             )
             .child(
@@ -1073,15 +1081,13 @@ impl Tuner {
     fn footer(&self, cx: &mut Context<Self>) -> Div {
         let colors = self.theme.colors();
         let card = &self.cards[self.selected];
-        let count = card
-            .draft
-            .iter()
-            .zip(card.current)
-            .filter(|(a, b)| **a != *b)
-            .count();
+        let count = card.change_count();
         let changed = count > 0;
-        let show_warning = self.status.is_empty() && !card.unconfirmed.is_empty();
-        let status = if show_warning {
+        let uncertain = (0..GPU_MIN).any(|i| card.unverified(i));
+        let show_warning = self.status.is_empty() && (uncertain || !card.unconfirmed.is_empty());
+        let status = if show_warning && uncertain {
+            "Unverified value. Check Tuning.".into()
+        } else if show_warning {
             "Unverified lock. Check Clock locks.".into()
         } else if self.status.is_empty() {
             match count {
@@ -1123,7 +1129,7 @@ impl Tuner {
                     .when(changed, |d| {
                         d.on_click(cx.listener(|this, _, window, cx| {
                             let card = &mut this.cards[this.selected];
-                            card.draft = card.current;
+                            card.revert();
                             this.status.clear();
                             this.input = None;
                             window.focus(&this.focus, cx);

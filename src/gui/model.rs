@@ -1,6 +1,6 @@
 use crate::{
-    get_acoustic_temperature, get_acoustic_temperature_range, ClockDomain, ClockReport, Config,
-    Sets,
+    get_acoustic_temperature, get_acoustic_temperature_range, ClockDomain, Config, Scalar, Sets,
+    Setting, WriteReport,
 };
 use nvml_wrapper::{
     enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor},
@@ -15,10 +15,10 @@ use std::{
     process::{Command, Output},
 };
 
-pub const CORE: usize = 0;
-pub const MEMORY: usize = 1;
-pub const POWER: usize = 2;
-pub const TEMP: usize = 3;
+pub const CORE: usize = Scalar::CoreOffset as usize;
+pub const MEMORY: usize = Scalar::MemoryOffset as usize;
+pub const POWER: usize = Scalar::PowerLimit as usize;
+pub const TEMP: usize = Scalar::TargetTemperature as usize;
 pub const GPU_MIN: usize = 4;
 pub const MEM_MIN: usize = 6;
 pub const LABELS: [&str; 8] = [
@@ -100,7 +100,22 @@ pub fn display(i: usize, n: i64) -> String {
     format!("{} {}", number(i, n), unit(i))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DemoProfile {
+    demo: Config,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarState {
+    Known,
+    Unverified,
+    Retry,
+}
+
 pub struct Card {
+    scalar_state: [ScalarState; GPU_MIN],
+    demo: bool,
     pub index: u32,
     pub name: String,
     pub current: Values,
@@ -140,11 +155,13 @@ impl Card {
             ..Default::default()
         });
         Self {
+            demo: false,
             index,
             name: gpu.name().unwrap_or_else(|_| format!("GPU {index}")),
             current,
             draft: current,
             unconfirmed: HashSet::new(),
+            scalar_state: [ScalarState::Known; GPU_MIN],
             ranges: [
                 offset(Clock::Graphics, (-500, 500)),
                 offset(Clock::Memory, (-2000, 2000)),
@@ -155,6 +172,35 @@ impl Card {
                 mem_range,
                 mem_range,
             ],
+        }
+    }
+
+    pub fn unverified(&self, i: usize) -> bool {
+        i < GPU_MIN && self.scalar_state[i] != ScalarState::Known
+    }
+
+    pub fn changed(&self, i: usize) -> bool {
+        self.current[i] != self.draft[i]
+            || (i < GPU_MIN && self.scalar_state[i] == ScalarState::Retry)
+    }
+
+    pub fn change_count(&self) -> usize {
+        (0..self.draft.len()).filter(|&i| self.changed(i)).count()
+    }
+
+    pub fn edit(&mut self, i: usize, value: i64) {
+        self.draft[i] = Some(value);
+        if self.unverified(i) {
+            self.scalar_state[i] = ScalarState::Retry;
+        }
+    }
+
+    pub fn revert(&mut self) {
+        self.draft = self.current;
+        for state in &mut self.scalar_state {
+            if *state == ScalarState::Retry {
+                *state = ScalarState::Unverified;
+            }
         }
     }
 
@@ -211,7 +257,13 @@ impl Card {
     }
 
     fn profile_entry(&self, data: &[u8]) -> Result<Option<Sets>, String> {
-        let config: Config = serde_json::from_slice(data).map_err(|e| e.to_string())?;
+        let config: Config = if self.demo {
+            serde_json::from_slice::<DemoProfile>(data)
+                .map_err(|_| "Demo mode requires a separate demo profile.".to_string())?
+                .demo
+        } else {
+            serde_json::from_slice(data).map_err(|e| format!("Invalid live profile. {e}"))?
+        };
         let entry = config.sets.get(&self.index).copied();
         if entry.is_some_and(|settings| settings.p0_only) {
             return Err(
@@ -226,16 +278,14 @@ impl Card {
         let settings = self
             .profile_entry(&data)?
             .ok_or_else(|| format!("No settings for GPU {} in this file.", self.index))?;
-        let mut next = self.current;
         let imported = values(settings);
-        self.validate_clocks(imported)?;
+        self.validate(imported)?;
+        self.revert();
         for (i, value) in imported.into_iter().enumerate() {
-            if value.is_some() {
-                next[i] = value;
+            if let Some(n) = value {
+                self.edit(i, n);
             }
         }
-        self.validate(next)?;
-        self.draft = next;
         Ok(())
     }
 
@@ -262,7 +312,7 @@ impl Card {
                 }
                 serde_json::from_slice(data).map_err(|e| e.to_string())?
             }
-            None => serde_json::json!({"sets":{}}),
+            None => serde_json::json!({}),
         };
         let sets = Sets {
             freq_offset: v[CORE].map(|n| n as i32),
@@ -277,7 +327,12 @@ impl Card {
         };
         let mut entry = serde_json::to_value(sets).map_err(|e| e.to_string())?;
         entry.as_object_mut().unwrap().retain(|_, v| !v.is_null());
-        doc["sets"][self.index.to_string()] = entry;
+        let profile = if self.demo {
+            &mut doc["demo"]
+        } else {
+            &mut doc
+        };
+        profile["sets"][self.index.to_string()] = entry;
         let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut file, &doc).map_err(|e| e.to_string())?;
         if let Some((_, access)) = &original {
@@ -325,7 +380,7 @@ impl Card {
             "set".into(),
             "--index".into(),
             self.index.to_string(),
-            "--report-clocks".into(),
+            "--report-writes".into(),
         ];
         let submission = Submission {
             index: self.index,
@@ -339,7 +394,7 @@ impl Card {
             return (submission, args);
         }
         for (i, flag) in FLAGS.iter().take(GPU_MIN).enumerate() {
-            if self.current[i] != self.draft[i] {
+            if self.changed(i) {
                 if let Some(value) = self.draft[i] {
                     args.extend([flag.to_string(), value.to_string()]);
                 }
@@ -475,26 +530,31 @@ impl Submission {
         let mut pending = HashSet::new();
         let mut cleared = false;
         for line in output.stdout.split(|byte| *byte == b'\n') {
-            match serde_json::from_slice::<ClockReport>(line) {
-                Ok(ClockReport::Started(domain)) => {
-                    pending.insert(domain);
+            match serde_json::from_slice::<WriteReport>(line) {
+                Ok(WriteReport::Started(setting)) => {
+                    pending.insert(setting);
                 }
-                Ok(ClockReport::Applied(domain)) => {
-                    pending.remove(&domain);
-                    match &self.change {
-                        Change::Clear(target) if *target == domain => {
+                Ok(WriteReport::Applied(setting)) => {
+                    pending.remove(&setting);
+                    match (&self.change, setting) {
+                        (Change::Clear(target), Setting::Clock(domain)) if *target == domain => {
                             card.confirm_clear(domain);
                             cleared = true;
                         }
-                        Change::Clear(_) => (),
-                        Change::Apply(draft) => {
+                        (Change::Clear(_), _) => (),
+                        (Change::Apply(draft), Setting::Clock(domain)) => {
                             card.unconfirmed.remove(&domain);
                             card.current[domain.range()].copy_from_slice(&draft[domain.range()]);
                         }
+                        (Change::Apply(draft), Setting::Scalar(field)) => {
+                            let i = field as usize;
+                            card.current[i] = draft[i];
+                            card.scalar_state[i] = ScalarState::Known;
+                        }
                     }
                 }
-                Ok(ClockReport::Rejected(domain)) => {
-                    pending.remove(&domain);
+                Ok(WriteReport::Rejected(setting)) => {
+                    pending.remove(&setting);
                 }
                 Err(_) => (),
             }
@@ -504,20 +564,34 @@ impl Submission {
                 card.current = draft;
             }
             if let Some(readback) = readback {
-                for (known, measured) in card.current[..GPU_MIN].iter_mut().zip(readback) {
-                    *known = measured.or(*known);
+                for (i, measured) in readback.into_iter().take(GPU_MIN).enumerate() {
+                    if measured.is_some() {
+                        card.current[i] = measured;
+                        card.scalar_state[i] = ScalarState::Known;
+                    }
                 }
+                pending.retain(|setting| match setting {
+                    Setting::Scalar(field) => readback[*field as usize].is_none(),
+                    Setting::Clock(_) => true,
+                });
             }
             if success && pending.is_empty() && card.draft == draft {
                 card.draft = card.current;
             }
         }
         if !pending.is_empty() {
-            for domain in pending {
-                card.unconfirmed.insert(domain);
-                card.current[domain.range()].fill(None);
+            for setting in pending {
+                match setting {
+                    Setting::Clock(domain) => {
+                        card.unconfirmed.insert(domain);
+                        card.current[domain.range()].fill(None);
+                    }
+                    Setting::Scalar(field) => {
+                        card.scalar_state[field as usize] = ScalarState::Unverified
+                    }
+                }
             }
-            return Err("Clock change unconfirmed. Check Clock locks before retrying.".into());
+            return Err("GPU change unconfirmed. Check unverified settings.".into());
         }
         if success {
             if matches!(self.change, Change::Clear(_)) && !cleared {
@@ -575,6 +649,7 @@ pub fn demo_card(index: u32) -> Card {
         None,
     ];
     Card {
+        demo: true,
         index,
         name: if first {
             "GeForce RTX 4070 Ti"
@@ -585,6 +660,7 @@ pub fn demo_card(index: u32) -> Card {
         current,
         draft: current,
         unconfirmed: HashSet::new(),
+        scalar_state: [ScalarState::Known; GPU_MIN],
         ranges: [
             (-500, 500),
             (-2000, 2000),
@@ -633,6 +709,13 @@ mod tests {
     use crate::{Cli, Commands};
     use clap::Parser;
 
+    fn live_card(index: u32) -> Card {
+        Card {
+            demo: false,
+            ..demo_card(index)
+        }
+    }
+
     fn parsed(card: &Card) -> Sets {
         parse_submission(card, card.submission(None).1)
     }
@@ -642,24 +725,30 @@ mod tests {
         let Some(Commands::Set {
             index,
             sets,
-            report_clocks,
+            report_writes,
         }) = Cli::try_parse_from(args).unwrap().command
         else {
             panic!()
         };
         assert_eq!(index, card.index);
-        assert!(report_clocks);
+        assert!(report_writes);
         sets
     }
 
     fn child_result(code: i32, completed: &[ClockDomain]) -> Output {
+        let reports = completed.iter().flat_map(|&domain| {
+            let setting = Setting::Clock(domain);
+            [WriteReport::Started(setting), WriteReport::Applied(setting)]
+        });
+        reported_result(code, reports)
+    }
+
+    fn reported_result(code: i32, reports: impl IntoIterator<Item = WriteReport>) -> Output {
         use std::os::unix::process::ExitStatusExt;
         let mut stdout = Vec::new();
-        for domain in completed {
-            for report in [ClockReport::Started(*domain), ClockReport::Applied(*domain)] {
-                serde_json::to_writer(&mut stdout, &report).unwrap();
-                stdout.push(b'\n');
-            }
+        for report in reports {
+            serde_json::to_writer(&mut stdout, &report).unwrap();
+            stdout.push(b'\n');
         }
         Output {
             status: std::process::ExitStatus::from_raw(code << 8),
@@ -730,7 +819,11 @@ mod tests {
         cards[0].draft[GPU_MIN..MEM_MIN].copy_from_slice(&[Some(900), Some(2250)]);
         let domain = ClockDomain::Core;
         let mut rejected = child_result(1, &[]);
-        serde_json::to_writer(&mut rejected.stdout, &ClockReport::Rejected(domain)).unwrap();
+        serde_json::to_writer(
+            &mut rejected.stdout,
+            &WriteReport::Rejected(Setting::Clock(domain)),
+        )
+        .unwrap();
         assert!(cards[0]
             .submission(Some(domain))
             .0
@@ -818,13 +911,114 @@ mod tests {
     }
 
     #[test]
+    fn restoring_acknowledged_values_after_partial_failure_sends_the_old_values() {
+        let mut cards = [live_card(0)];
+        let before = cards[0].current;
+        cards[0].draft[..GPU_MIN].copy_from_slice(&[Some(75), Some(200), Some(220000), Some(76)]);
+        let applied = cards[0].draft;
+        let reports = [
+            Scalar::CoreOffset,
+            Scalar::MemoryOffset,
+            Scalar::PowerLimit,
+            Scalar::TargetTemperature,
+        ]
+        .into_iter()
+        .flat_map(|field| {
+            let setting = Setting::Scalar(field);
+            [WriteReport::Started(setting), WriteReport::Applied(setting)]
+        });
+        let result = reported_result(1, reports);
+        assert!(cards[0]
+            .submission(None)
+            .0
+            .finish(&mut cards, Ok(result), Some([None; 8]))
+            .is_err());
+        assert_eq!(cards[0].current, applied);
+        cards[0].draft = before;
+        assert_eq!(
+            parsed(&cards[0]),
+            Sets {
+                freq_offset: Some(0),
+                mem_offset: Some(0),
+                power_limit: Some(285000),
+                target_temp: Some(83),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn partial_failure_uses_measured_values_and_leaves_rejected_edits_pending() {
+        let mut cards = [live_card(0)];
+        cards[0].draft[CORE] = Some(75);
+        cards[0].draft[MEMORY] = Some(200);
+        let core = Setting::Scalar(Scalar::CoreOffset);
+        let memory = Setting::Scalar(Scalar::MemoryOffset);
+        let result = reported_result(
+            1,
+            [
+                WriteReport::Started(core),
+                WriteReport::Applied(core),
+                WriteReport::Started(memory),
+                WriteReport::Rejected(memory),
+            ],
+        );
+        let mut readback = [None; 8];
+        readback[CORE] = Some(70);
+        assert!(cards[0]
+            .submission(None)
+            .0
+            .finish(&mut cards, Ok(result), Some(readback))
+            .is_err());
+        assert_eq!(cards[0].current[CORE], Some(70));
+        assert_eq!(cards[0].current[MEMORY], Some(0));
+        assert_eq!(parsed(&cards[0]).mem_offset, Some(200));
+        cards[0].revert();
+        assert_eq!(cards[0].draft[CORE], Some(70));
+        assert_eq!(cards[0].draft[MEMORY], Some(0));
+    }
+
+    #[test]
+    fn interrupted_scalar_write_allows_explicit_restore_after_revert() {
+        let mut cards = [live_card(0)];
+        let power = Setting::Scalar(Scalar::PowerLimit);
+        cards[0].edit(POWER, 220000);
+        let result = reported_result(1, [WriteReport::Started(power)]);
+        assert!(cards[0]
+            .submission(None)
+            .0
+            .finish(&mut cards, Ok(result), None)
+            .is_err());
+        cards[0].revert();
+        assert!(cards[0].unverified(POWER));
+        assert_eq!(cards[0].change_count(), 0);
+        cards[0].edit(CORE, 25);
+        assert_eq!(parsed(&cards[0]).power_limit, None);
+        cards[0].revert();
+        cards[0].edit(POWER, 285000);
+        assert_eq!(cards[0].change_count(), 1);
+        assert_eq!(parsed(&cards[0]).power_limit, Some(285000));
+        let result = reported_result(
+            0,
+            [WriteReport::Started(power), WriteReport::Applied(power)],
+        );
+        cards[0]
+            .submission(None)
+            .0
+            .finish(&mut cards, Ok(result), None)
+            .unwrap();
+        assert!(!cards[0].unverified(POWER));
+        assert_eq!(cards[0].change_count(), 0);
+    }
+
+    #[test]
     fn interrupted_clock_write_stays_unverified_through_revert_until_cleared() {
         let mut cards = [demo_card(0)];
         cards[0].draft[GPU_MIN..].copy_from_slice(&[Some(800), Some(2250), Some(2000), Some(8500)]);
         let mut output = child_result(1, &[ClockDomain::Core]);
         serde_json::to_writer(
             &mut output.stdout,
-            &ClockReport::Started(ClockDomain::Memory),
+            &WriteReport::Started(Setting::Clock(ClockDomain::Memory)),
         )
         .unwrap();
         output.stdout.extend_from_slice(b"\n{\"Applied\":");
@@ -865,14 +1059,14 @@ mod tests {
         let mut interrupted = child_result(1, &[]);
         serde_json::to_writer(
             &mut interrupted.stdout,
-            &ClockReport::Started(ClockDomain::Core),
+            &WriteReport::Started(Setting::Clock(ClockDomain::Core)),
         )
         .unwrap();
         let mut rejected = interrupted.clone();
         rejected.stdout.push(b'\n');
         serde_json::to_writer(
             &mut rejected.stdout,
-            &ClockReport::Rejected(ClockDomain::Core),
+            &WriteReport::Rejected(Setting::Clock(ClockDomain::Core)),
         )
         .unwrap();
         assert!(cards[0]
@@ -941,14 +1135,45 @@ mod tests {
     }
 
     #[test]
+    fn demo_profiles_round_trip_without_becoming_live_startup_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.json");
+        let mut card = demo_card(0);
+        card.draft[CORE] = Some(125);
+        card.save(&path).unwrap();
+        demo_card(1).save(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(serde_json::from_slice::<Config>(&bytes).is_err());
+        assert!(live_card(0).load(&path).is_err());
+        assert!(live_card(0).save(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let mut loaded = demo_card(0);
+        loaded.load(&path).unwrap();
+        assert_eq!(loaded.draft, card.draft);
+    }
+
+    #[test]
+    fn demo_cannot_load_or_overwrite_a_live_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("startup.json");
+        let original = r#"{"sets":{"0":{"freqOffset":40}}}"#;
+        fs::write(&path, original).unwrap();
+        let mut demo = demo_card(0);
+        assert!(demo.save(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(demo.load(&path).is_err());
+        assert_eq!(demo.current, demo.draft);
+    }
+
+    #[test]
     fn saving_never_splits_hard_linked_profiles() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
         let startup = dir.path().join("startup.json");
-        demo_card(0).save(&path).unwrap();
+        live_card(0).save(&path).unwrap();
         fs::hard_link(&path, &startup).unwrap();
         let original = fs::read(&path).unwrap();
-        assert!(demo_card(1).save(&path).unwrap_err().contains("hard link"));
+        assert!(live_card(1).save(&path).unwrap_err().contains("hard link"));
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(fs::read(&startup).unwrap(), original);
     }
@@ -972,15 +1197,15 @@ mod tests {
     fn replacing_a_shared_profile_preserves_access() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
-        demo_card(0).save(&path).unwrap();
+        live_card(0).save(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         let before = fs::metadata(&path).unwrap();
-        demo_card(1).save(&path).unwrap();
+        live_card(1).save(&path).unwrap();
         let after = fs::metadata(&path).unwrap();
         assert_eq!(after.mode(), before.mode());
         assert_eq!(after.uid(), before.uid());
         assert_eq!(after.gid(), before.gid());
-        demo_card(1).load(&path).unwrap();
+        live_card(1).load(&path).unwrap();
     }
 
     #[test]
@@ -991,10 +1216,10 @@ mod tests {
         let target = profiles.join("startup.json");
         let link = dir.path().join("profile.json");
         std::os::unix::fs::symlink("profiles/startup.json", &link).unwrap();
-        let card = demo_card(1);
+        let card = live_card(1);
         assert!(card.save(&link).is_err());
         assert!(link.is_symlink());
-        demo_card(0).save(&target).unwrap();
+        live_card(0).save(&target).unwrap();
         let lock = fs::File::open(&profiles).unwrap();
         lock.lock().unwrap();
         assert!(card.save(&link).is_err());
@@ -1012,7 +1237,7 @@ mod tests {
         let path = dir.path().join("profile.json");
         let lock = fs::File::open(dir.path()).unwrap();
         lock.lock().unwrap();
-        let card = demo_card(1);
+        let card = live_card(1);
         assert!(card.save(&path).is_err());
         assert!(!path.exists());
         fs::write(&path, r#"{"sets":{"0":{"freqOffset":125}}}"#).unwrap();
@@ -1025,7 +1250,7 @@ mod tests {
 
     #[test]
     fn only_edits_are_sent_and_clocks_are_always_paired() {
-        let mut card = demo_card(1);
+        let mut card = live_card(1);
         card.draft[CORE] = Some(-55);
         card.draft[POWER] = Some(180500);
         card.draft[GPU_MIN..=GPU_MIN + 1].copy_from_slice(&[Some(800), Some(2050)]);
@@ -1068,7 +1293,7 @@ mod tests {
     fn invalid_retained_clock_ranges_leave_the_original_profile_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("startup.json");
-        let mut card = demo_card(0);
+        let mut card = live_card(0);
         card.draft[CORE] = Some(50);
         for entry in [
             r#"{"minClock":800}"#,
@@ -1084,7 +1309,7 @@ mod tests {
         }
         card.draft[GPU_MIN..MEM_MIN].copy_from_slice(&[Some(800), Some(2200)]);
         card.save(&path).unwrap();
-        let mut loaded = demo_card(0);
+        let mut loaded = live_card(0);
         loaded.load(&path).unwrap();
         assert_eq!(loaded.draft, card.draft);
     }
@@ -1093,16 +1318,16 @@ mod tests {
     fn saving_a_fresh_draft_keeps_unavailable_values_and_existing_clock_pairs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("startup.json");
-        let mut startup = demo_card(0);
+        let mut startup = live_card(0);
         startup.draft[GPU_MIN..].copy_from_slice(&[Some(800), Some(2250), Some(2000), Some(8500)]);
         startup.draft[TEMP] = Some(75);
         assert_eq!(startup.save(&path).unwrap(), SaveOutcome::Saved);
-        let mut fresh = demo_card(0);
+        let mut fresh = live_card(0);
         fresh.current[TEMP] = None;
         fresh.draft[TEMP] = None;
         fresh.draft[CORE] = Some(110);
         assert_eq!(fresh.save(&path).unwrap(), SaveOutcome::KeptExistingValues);
-        let mut loaded = demo_card(0);
+        let mut loaded = live_card(0);
         loaded.load(&path).unwrap();
         startup.draft[CORE] = Some(110);
         assert_eq!(loaded.draft, startup.draft);
@@ -1120,7 +1345,7 @@ mod tests {
     fn save_and_load_preserve_all_settings_and_other_gpus() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
-        let mut card = demo_card(0);
+        let mut card = live_card(0);
         card.draft = [
             Some(-120),
             Some(225),
@@ -1132,8 +1357,8 @@ mod tests {
             Some(9600),
         ];
         card.save(&path).unwrap();
-        demo_card(1).save(&path).unwrap();
-        let mut other = demo_card(0);
+        live_card(1).save(&path).unwrap();
+        let mut other = live_card(0);
         other.load(&path).unwrap();
         assert_eq!(card.draft, other.draft);
         assert_ne!(other.draft, other.current);
@@ -1145,12 +1370,12 @@ mod tests {
         let path = dir.path().join("profile.json");
         let profile = r#"{"sets":{"0":{"p0Only":true,"freqOffset":100}}}"#;
         fs::write(&path, profile).unwrap();
-        let mut card = demo_card(0);
+        let mut card = live_card(0);
         assert!(card.load(&path).unwrap_err().contains("P0-only"));
         assert_eq!(card.current, card.draft);
         assert!(card.save(&path).unwrap_err().contains("P0-only"));
         assert_eq!(fs::read_to_string(&path).unwrap(), profile);
-        demo_card(1).save(&path).unwrap();
+        live_card(1).save(&path).unwrap();
         let config: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(config.sets[&0].p0_only);
         assert_eq!(config.sets[&0].freq_offset, Some(100));
@@ -1160,7 +1385,7 @@ mod tests {
     fn reject_invalid_profiles_without_modifying_draft() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
-        let mut card = demo_card(0);
+        let mut card = live_card(0);
         card.draft[CORE] = Some(35);
         let before = card.draft;
         for data in [
