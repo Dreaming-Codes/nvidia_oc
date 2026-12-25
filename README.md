@@ -14,9 +14,9 @@ Build with stable Rust, pkg-config, the development libraries for Fontconfig, XC
 cargo run --features gui -- gui
 ```
 
-Run the desktop app as a regular user. If the app finds `pkexec` on your `PATH`, **Apply changes** and **Clear lock…** on a real GPU require PolicyKit authorization, even when you start the app from a terminal. If you cancel or PolicyKit denies the request, the app won’t retry with another helper.
+Run the desktop app as a regular user. By default, **Apply changes** and **Clear lock…** use PolicyKit if `pkexec` is on your `PATH`. Otherwise the CLI selects `sudo` first and `doas` second.
 
-For terminal authorization, use the [command-line example](#command-line-example). The CLI looks for `sudo`, then `doas`, then `pkexec`. It uses the first helper it finds and stops if that helper denies the request. The desktop app lets the CLI choose only when it cannot find `pkexec`.
+To choose an approved helper for the session, launch the GUI from a terminal with `--auth sudo`, `--auth doas` or `--auth pkexec`. For example, run `cargo run --features gui -- gui --auth doas` to use `doas` even when `pkexec` is installed. Keep the terminal open for `sudo` or `doas` prompts. If the selected helper is missing or denies a request, the app stops that request without trying another helper.
 
 To explore the controls with two simulated GPUs and no hardware access, run
 `cargo run --features gui -- gui --demo`.
@@ -50,7 +50,7 @@ The examples use the default Cargo debug binary from the repository root. The de
 ./target/debug/nvidia_oc set --index 0 --power-limit 200000 --freq-offset 160 --mem-offset 850 --min-clock 0 --max-clock 2000
 ```
 
-If your account uses `doas` and `sudo` is also installed, choose `doas` explicitly. For example, to clear GPU 0’s current core clock lock, run
+The CLI looks for `sudo`, then `doas`, then `pkexec` and uses the first one it finds. If your account uses `doas` and `sudo` is also installed, choose `doas` explicitly. For example, to clear GPU 0’s current core clock lock, run
 
 ```bash
 doas ./target/debug/nvidia_oc set --index 0 --reset-clock

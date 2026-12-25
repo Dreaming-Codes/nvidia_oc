@@ -4,7 +4,7 @@ mod theme;
 
 use theme::{Palette, Theme};
 
-use crate::ClockDomain;
+use crate::{AuthHelper, ClockDomain};
 use gpui::{
     div, prelude::*, px, relative, rgb, size, App, Bounds, Context, Div, FocusHandle, FontWeight,
     MouseButton, PathPromptOptions, Pixels, QuitMode, Stateful, TitlebarOptions, Window,
@@ -18,7 +18,7 @@ use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
 const PANEL: u32 = 0x11292f;
 const SUBTLE: u32 = 0xaac2c6;
 const MINT: u32 = 0x66ecd0;
-pub fn run(demo: bool, file: Option<PathBuf>) {
+pub fn run(demo: bool, file: Option<PathBuf>, auth: Option<AuthHelper>) {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
@@ -34,7 +34,7 @@ pub fn run(demo: bool, file: Option<PathBuf>) {
                     app_id: Some("nvidia_oc".into()),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| Tuner::new(demo, file, window, cx)),
+                move |window, cx| cx.new(|cx| Tuner::new(demo, file, auth, window, cx)),
             );
             cx.spawn(async move |cx| {
                 if let Err(e) = opening.await {
@@ -97,6 +97,7 @@ struct Tuner {
     theme: Theme,
     demo: bool,
     file: Option<PathBuf>,
+    auth: Option<AuthHelper>,
     nvml: Option<Nvml>,
     cards: Vec<Card>,
     selected: usize,
@@ -117,7 +118,13 @@ struct Tuner {
 }
 
 impl Tuner {
-    fn new(demo: bool, file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        demo: bool,
+        file: Option<PathBuf>,
+        auth: Option<AuthHelper>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let tuner = cx.weak_entity();
@@ -137,6 +144,7 @@ impl Tuner {
             theme: Theme::load(window.appearance()),
             demo,
             file,
+            auth,
             nvml: None,
             cards: vec![],
             selected: 0,
@@ -356,9 +364,15 @@ impl Tuner {
             return;
         }
         self.activity = Activity::Applying;
-        self.report(Ok("Applying changes…".into()));
+        let auth = self.auth;
+        self.report(Ok(match auth {
+            Some(AuthHelper::Sudo | AuthHelper::Doas) => "Applying… Check your terminal.".into(),
+            _ => "Applying changes…".into(),
+        }));
         cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { model::apply(args) }).await;
+            let result = cx
+                .background_spawn(async move { model::apply(args, auth) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.activity = Activity::Idle;
                 let readback = this

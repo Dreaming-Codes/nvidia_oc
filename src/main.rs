@@ -37,16 +37,23 @@ enum Commands {
     /// Open the desktop GPU tuner
     #[cfg(feature = "gui")]
     #[command(
-        after_help = "Run the GUI as a regular user. If pkexec is on PATH, changing GPU settings\n\
-                      or clearing locks requires PolicyKit authorization even from a terminal.\n\
-                      The GUI does not retry denied requests. The CLI selects sudo before doas.\n\
-                      To choose doas explicitly, run 'doas nvidia_oc set ...' with the installed\n\
-                      CLI or 'doas ./target/debug/nvidia_oc set ...' from the repository root."
+        after_help = "Run the GUI as a regular user. By default it prefers pkexec when available.\n\
+                      For terminal authorization, start it with 'gui --auth sudo' or 'gui --auth doas'.\n\
+                      A denied request is never retried with another helper. For direct CLI use,\n\
+                      run 'doas nvidia_oc set ...' or 'doas ./target/debug/nvidia_oc set ...'."
     )]
     Gui {
         /// Use simulated GPUs without accessing hardware
         #[arg(long)]
         demo: bool,
+
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with = "demo",
+            help = "Choose the authorization helper for Apply and Clear lock"
+        )]
+        auth: Option<AuthHelper>,
     },
     /// Sets GPU parameters like frequency offset and power limit
     Set {
@@ -72,6 +79,14 @@ enum Commands {
         #[arg(value_enum)]
         shell: Shell,
     },
+}
+
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum AuthHelper {
+    Pkexec,
+    Sudo,
+    Doas,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
@@ -294,7 +309,7 @@ fn main() {
 
     match &cli.command {
         #[cfg(feature = "gui")]
-        Some(Commands::Gui { demo }) => gui::run(*demo, cli.file),
+        Some(Commands::Gui { demo, auth }) => gui::run(*demo, cli.file, *auth),
         Some(Commands::Set {
             index,
             sets,

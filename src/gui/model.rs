@@ -1,6 +1,6 @@
 use crate::{
-    get_acoustic_temperature, get_acoustic_temperature_range, ClockDomain, Config, Scalar, Sets,
-    Setting, WriteReport,
+    get_acoustic_temperature, get_acoustic_temperature_range, AuthHelper, ClockDomain, Config,
+    Scalar, Sets, Setting, WriteReport,
 };
 use nvml_wrapper::{
     enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor},
@@ -12,7 +12,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{fchown, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 pub const CORE: usize = Scalar::CoreOffset as usize;
@@ -636,16 +636,40 @@ impl Submission {
     }
 }
 
-pub fn apply(args: Vec<String>) -> Result<Output, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = if !sudo2::running_as_root() && which::which("pkexec").is_ok() {
-        let mut cmd = Command::new("pkexec");
-        cmd.arg(exe);
-        cmd
-    } else {
-        Command::new(exe)
+fn apply_command(
+    exe: &Path,
+    auth: Option<AuthHelper>,
+    root: bool,
+    pkexec_available: bool,
+) -> Command {
+    if root {
+        return Command::new(exe);
+    }
+    let helper = match auth.or(pkexec_available.then_some(AuthHelper::Pkexec)) {
+        Some(AuthHelper::Pkexec) => "pkexec",
+        Some(AuthHelper::Sudo) => "sudo",
+        Some(AuthHelper::Doas) => "doas",
+        None => return Command::new(exe),
     };
-    cmd.args(args).output().map_err(|e| e.to_string())
+    let mut command = Command::new(helper);
+    command.arg(exe).stdin(Stdio::inherit());
+    command
+}
+
+pub fn apply(args: Vec<String>, auth: Option<AuthHelper>) -> Result<Output, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut command = apply_command(
+        &exe,
+        auth,
+        sudo2::running_as_root(),
+        which::which("pkexec").is_ok(),
+    );
+    command.args(args).output().map_err(|e| {
+        format!(
+            "Could not start {}. {e}",
+            command.get_program().to_string_lossy()
+        )
+    })
 }
 
 pub fn sample(nvml: &Nvml, index: u32) -> Sample {
@@ -736,6 +760,45 @@ mod tests {
     use super::*;
     use crate::{Cli, Commands};
     use clap::Parser;
+
+    #[test]
+    fn selected_helper_handles_both_apply_and_clear_even_with_pkexec_installed() {
+        let exe = Path::new("/opt/GPU tools/nvidia_oc");
+        let mut card = live_card(0);
+        card.edit(POWER, 245000);
+        for helper in ["sudo", "doas", "pkexec"] {
+            let cli = Cli::try_parse_from(["nvidia_oc", "gui", "--auth", helper]).unwrap();
+            let Some(Commands::Gui { auth, .. }) = cli.command else {
+                panic!()
+            };
+            for clear in [None, Some(ClockDomain::Core), Some(ClockDomain::Memory)] {
+                let (_, args) = card.submission(clear);
+                let mut cmd = apply_command(exe, auth, false, true);
+                cmd.args(&args);
+                assert_eq!(cmd.get_program(), helper);
+                let mut tokens = cmd.get_args();
+                assert_eq!(tokens.next(), Some(exe.as_os_str()));
+                assert!(tokens.eq(args.iter().map(std::ffi::OsStr::new)));
+            }
+        }
+        assert!(Cli::try_parse_from(["nvidia_oc", "gui", "--auth", "other"]).is_err());
+        assert!(Cli::try_parse_from(["nvidia_oc", "gui", "--demo", "--auth", "sudo"]).is_err());
+    }
+
+    #[test]
+    fn desktop_defaults_to_pkexec_then_leaves_selection_to_the_cli() {
+        let exe = Path::new("/opt/nvidia_oc");
+        assert_eq!(
+            apply_command(exe, None, false, true).get_program(),
+            "pkexec"
+        );
+        assert_eq!(apply_command(exe, None, false, false).get_program(), exe);
+        assert_eq!(apply_command(exe, None, true, true).get_program(), exe);
+        assert_eq!(
+            apply_command(exe, Some(AuthHelper::Pkexec), false, false).get_program(),
+            "pkexec"
+        );
+    }
 
     fn live_card(index: u32) -> Card {
         Card {
