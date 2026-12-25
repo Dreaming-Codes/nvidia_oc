@@ -209,8 +209,27 @@ impl Card {
 
     pub fn revert(&mut self) {
         self.failed_batch = None;
+        self.reset_draft();
+    }
+
+    fn reset_draft(&mut self) {
         self.draft = self.current;
         self.edited.fill(false);
+    }
+
+    fn discard_completed_batch(&mut self) {
+        if self.failed_batch.as_ref().is_some_and(|batch| {
+            batch.requested.iter().all(|setting| match *setting {
+                Setting::Scalar(field) => {
+                    !self.changed(field as usize) && !self.unverified(field as usize)
+                }
+                Setting::Clock(domain) => {
+                    !self.clock_changed(domain) && !self.unconfirmed.contains(&domain)
+                }
+            })
+        }) {
+            self.failed_batch = None;
+        }
     }
 
     pub fn can_restage(&self) -> bool {
@@ -432,12 +451,12 @@ impl Card {
     }
 
     pub fn confirm_clear(&mut self, domain: ClockDomain) {
-        self.failed_batch = None;
         if !self.clock_changed(domain) {
             self.draft[domain.range()].fill(None);
         }
         self.current[domain.range()].fill(None);
         self.unconfirmed.remove(&domain);
+        self.discard_completed_batch();
     }
 
     pub fn submission(&self, clear_only: Option<ClockDomain>) -> (Submission, Vec<String>) {
@@ -714,7 +733,7 @@ impl Submission {
                 });
             }
             if success && pending.is_empty() && same_draft {
-                card.revert();
+                card.reset_draft();
             }
         }
         let unconfirmed = !pending.is_empty();
@@ -748,6 +767,7 @@ impl Submission {
                     requested: self.requested,
                 });
             }
+            card.discard_completed_batch();
         }
         output.status?;
         if unconfirmed {
@@ -1909,6 +1929,61 @@ mod tests {
             cards[0].reset_domains(),
             Some("core and memory clock locks")
         );
+    }
+
+    #[test]
+    fn batch_survives_other_clock_recovery_until_the_interrupted_reset_is_confirmed() {
+        for memory_in_batch in [false, true] {
+            let mut cards = [live_card(0)];
+            cards[0].current[GPU_MIN..MEM_MIN].copy_from_slice(&[Some(800), Some(2000)]);
+            if memory_in_batch {
+                cards[0].current[MEM_MIN..].copy_from_slice(&[Some(2000), Some(8500)]);
+            }
+            cards[0].edit(POWER, 220000);
+            let (submission, original) = cards[0].submission(None);
+            let power = Setting::Scalar(Scalar::PowerLimit);
+            let interrupted = reported_result(
+                1,
+                [
+                    WriteReport::Started(power),
+                    WriteReport::Applied(power),
+                    WriteReport::Started(Setting::Clock(ClockDomain::Core)),
+                ],
+            );
+            assert!(submission
+                .finish(&mut cards, Ok(interrupted), None)
+                .is_err());
+            assert!(cards[0].can_restage());
+
+            let clear_only = (!memory_in_batch).then_some(ClockDomain::Memory);
+            let (retry, args) = cards[0].submission(clear_only);
+            assert_eq!(args[0], "clear");
+            assert_eq!(args.last().unwrap(), "--reset-mem-clock");
+            retry
+                .finish(
+                    &mut cards,
+                    Ok(child_result(0, &[ClockDomain::Memory])),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(cards[0].unconfirmed, HashSet::from([ClockDomain::Core]));
+            assert_eq!(cards[0].change_count(), 0);
+            assert!(cards[0].can_restage());
+
+            if memory_in_batch {
+                cards[0]
+                    .submission(Some(ClockDomain::Core))
+                    .0
+                    .finish(&mut cards, Ok(child_result(0, &[ClockDomain::Core])), None)
+                    .unwrap();
+                assert!(cards[0].unconfirmed.is_empty());
+                assert!(!cards[0].can_restage());
+            } else {
+                cards[0].restage();
+                assert_eq!(cards[0].submission(None).1, original);
+                assert_eq!(cards[0].reset_domains(), Some("core clock lock"));
+            }
+        }
     }
 
     #[test]
