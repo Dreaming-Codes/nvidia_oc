@@ -4,6 +4,10 @@ NVIDIA_OC tunes NVIDIA GPUs on Linux using NVML. It includes a command-line tool
 
 ## Desktop app
 
+[![NVIDIA_OC in dark mode with live graphs and four pending tuning changes](docs/tuning.png)](docs/walkthrough.mp4?raw=true)
+
+[Watch the 52-second walkthrough](docs/walkthrough.mp4?raw=true) to see both themes, clock locks, GPU switching and JSON profiles in demo mode.
+
 Build with stable Rust, pkg-config, the development libraries for XCB, xkbcommon and xkbcommon-x11, and a Vulkan-capable graphics stack. On NixOS, run `nix-shell` in the repository first.
 
 ```bash
