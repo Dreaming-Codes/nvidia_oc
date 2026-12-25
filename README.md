@@ -17,13 +17,9 @@ cargo build --features gui
 
 The build produces the original CLI (`nvidia_oc`), a desktop app (`nvidia_oc_gui`) and a GPU writer (`nvidia_oc_apply`). Keep the desktop app and writer from the same build together in one directory. The desktop looks for the writer beside its own executable.
 
-Run the desktop app as a regular user. Both live and demo modes refuse to start as root or when real and effective user or group IDs differ. Profile and theme files are written as your user. For **Apply changes** and **Clear lock…**, the app looks for `pkexec` (PolicyKit), then `sudo`, then `doas` and starts the first helper it finds.
+Run the desktop app as your own user. Both modes refuse root, mismatched real and effective IDs, and launches marked by `sudo`, `doas` or `pkexec`. Profile and theme files are written with the desktop account’s permissions.
 
-To choose an approved helper for the session, launch the GUI from a terminal with `--auth sudo`, `--auth doas` or `--auth pkexec`. For example, run `./target/debug/nvidia_oc_gui --auth doas` to use `doas` even when `pkexec` is installed. Keep the terminal open for `sudo` or `doas` prompts. If the selected helper is missing or denies a request, the app stops that request without trying another helper.
-
-If you manage authorization rules, leave the desktop out of them. Install the writer in an administrator-controlled directory before granting access to it. Review any wildcard rules that could match the new binaries. Scope grants to the writer’s exact path, the intended GPU and the permitted arguments. Existing rules for the exact `nvidia_oc` executable do not cover either new binary.
-
-The writer requires root and never requests elevation itself. Its `set` command accepts settings only. Its `clear` command only removes locks. A draft that does both uses `apply-with-reset`, which applies the settings first and then clears the requested locks. Authorize these operations separately. Clearing a lock affects the GPU even if a different application set it.
+For **Apply changes** and **Clear lock…**, the desktop starts `sudo` if installed, otherwise `doas`. Keep the terminal open for authorization prompts. You can choose a specific helper with `--auth sudo`, `--auth doas` or [`--auth pkexec`](#delegated-access). For example, run `./target/debug/nvidia_oc_gui --auth doas` to use `doas` even when `sudo` is installed. A missing helper or denied request stops that operation without retrying through another helper.
 
 To cancel authorization, press Escape in the app or cancel at the prompt. During Apply, Ctrl+C in the terminal interrupts the foreground request and keeps the desktop open. Escape requests an interrupt on systems that support Linux process file descriptors. If the helper cannot be interrupted, cancel at the prompt. The app waits for the result because some changes may already have reached the GPU.
 
@@ -50,6 +46,27 @@ Driver support varies. A reported range does not guarantee stability. Make small
 If the writer stops during an offset, power or temperature change and the driver cannot read it back, the app marks the value **Unverified**. After **Revert**, **Save** skips that setting while it remains unverified, keeping any existing profile value. Enter or load a value to include it again. For clocks, **Lock unverified** stays visible after **Revert**. Verify the GPU and either apply the desired range again or use **Clear lock…** after reverting the draft.
 
 The app stays open while Apply runs. If a session ends with a lock still active, reopen **Clock locks**, verify the GPU and choose **Clear lock…** beside the affected clock. This leaves pending edits unapplied. For terminal recovery with the desktop build, check the GPU index and run `sudo ./target/debug/nvidia_oc_apply clear --index 0 --reset-clock` for GPU 0’s core or `sudo ./target/debug/nvidia_oc_apply clear --index 0 --reset-mem-clock` for its memory. The writer emits JSON progress reports and clears the lock without a confirmation dialog. The CLI-only build has no reset command.
+
+### Delegated access
+
+Keep the desktop out of all elevation and cross-account grants. Review wildcard rules before installing the new executables. Install the matching desktop and writer together in an administrator-controlled directory before delegating access. Rules for the exact `nvidia_oc` executable do not cover either new binary.
+
+The writer requires root and never requests elevation itself. Its `set` command accepts settings only. Its `clear` command only removes locks. A draft that does both uses `apply-with-reset`, which applies the settings first and then clears the requested locks. Clearing a lock affects the GPU even if a different application set it. For `sudo` or `doas`, restrict the grant to the writer’s absolute path and the complete argument list, including the operation, GPU index, clock domain and values.
+
+PolicyKit is opt-in. To use `./target/debug/nvidia_oc_gui --auth pkexec`, an administrator must also configure `/etc/nvidia_oc-pkexec.json`. Use a regular file owned by root with mode `0600`. The writer rejects symbolic links and files writable by the group or others. It checks the invoking UID supplied by `pkexec` and the complete argument list on every request, even if PolicyKit remembers a previous authorization. Missing or invalid rules deny the request.
+
+This example permits UID 1000 to set a 220 W power limit or clear the core lock on GPU 0. Each array is one complete request, in argument order, without the executable name. A combined operation requires its own entry.
+
+```json
+{
+  "1000": [
+    ["set", "--index", "0", "--power-limit", "220000"],
+    ["clear", "--index", "0", "--reset-clock"]
+  ]
+}
+```
+
+Use direct `pkexec` invocation of the writer. Keep the PolicyKit rule specific to the installed writer and avoid retained authorization. The JSON file applies only to `pkexec`. Check any separate `sudo` or `doas` grants for the same account.
 
 ## Command-line example
 
@@ -83,6 +100,8 @@ Some [NVIDIA drivers have been reported to apply P0 writes across all states](ht
 Power limits, clock locks, and target temperature apply to the whole GPU. Set them in a separate command. For JSON configuration, add `"p0Only": true` alongside the offsets for the desired GPU. Unknown configuration keys now cause an error so a typo cannot silently select global offsets.
 
 ## Run on Startup
+
+In startup JSON, supply both ends of each clock range or omit both. The maximum must be positive and at least the minimum. The CLI validates all GPU entries before applying any settings.
 
 To ensure NVIDIA_OC runs on startup, follow these steps:
 

@@ -1,7 +1,53 @@
 use crate::{ClockDomain, Sets, Setting, WriteReport};
 use clap::{Args, Parser, Subcommand};
 use nvml_wrapper::Nvml;
-use std::io::{self, Write};
+use std::{
+    collections::HashMap,
+    fs::OpenOptions,
+    io::{self, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+};
+
+const PKEXEC_POLICY: &str = "/etc/nvidia_oc-pkexec.json";
+
+fn authorize_pkexec(uid: &str, args: &[String], policy: impl io::Read) -> Result<(), &'static str> {
+    let rules: HashMap<u32, Vec<Vec<String>>> =
+        serde_json::from_reader(policy).map_err(|_| "Invalid /etc/nvidia_oc-pkexec.json.")?;
+    let uid = uid.parse::<u32>().map_err(|_| "Invalid pkexec user ID.")?;
+    if rules
+        .get(&uid)
+        .is_some_and(|requests| requests.iter().any(|request| request == args))
+    {
+        Ok(())
+    } else {
+        Err("This GPU request is not allowed by /etc/nvidia_oc-pkexec.json.")
+    }
+}
+
+fn authorize() -> Result<(), &'static str> {
+    if !rustix::process::geteuid().is_root() {
+        return Err("Run the writer through an approved helper.");
+    }
+    let Some(uid) = std::env::var_os("PKEXEC_UID") else {
+        return Ok(());
+    };
+    let policy = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(PKEXEC_POLICY)
+        .map_err(|_| "Cannot open /etc/nvidia_oc-pkexec.json.")?;
+    let metadata = policy
+        .metadata()
+        .map_err(|_| "Cannot check pkexec policy permissions.")?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err("Unsafe /etc/nvidia_oc-pkexec.json ownership or permissions.");
+    }
+    authorize_pkexec(
+        uid.to_str().ok_or("Invalid pkexec user ID.")?,
+        &std::env::args().skip(1).collect::<Vec<_>>(),
+        policy,
+    )
+}
 
 #[derive(Parser, Debug)]
 #[command(version, about = "Apply an authorized desktop request to a single GPU")]
@@ -57,6 +103,7 @@ impl Writer {
                 resets,
             } => (index, sets, resets),
         };
+        sets.validate()?;
         if (resets.reset_clock && sets.min_clock.is_some())
             || (resets.reset_mem_clock && sets.min_mem_clock.is_some())
         {
@@ -81,8 +128,8 @@ pub fn run() {
         )
         .exit()
     });
-    if !rustix::process::geteuid().is_root() {
-        eprintln!("Failed to authorize GPU changes. Run the writer through an approved helper.");
+    if let Err(message) = authorize() {
+        eprintln!("Failed to authorize GPU changes. {message}");
         std::process::exit(1);
     }
     let nvml = Nvml::init().expect("Failed to initialize NVML");
@@ -103,6 +150,32 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pkexec_requires_a_fresh_exact_match_for_each_user_and_request() {
+        let rules = br#"{"1000":[["clear","--index","0","--reset-clock"],["set","--index","0","--power-limit","220000"]]}"#;
+        let allowed = |uid, request: &str| {
+            let args = request
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            authorize_pkexec(uid, &args, &rules[..]).is_ok()
+        };
+        assert!(allowed("1000", "clear --index 0 --reset-clock"));
+        assert!(!allowed("1001", "clear --index 0 --reset-clock"));
+        assert!(!allowed("1000", "clear --index 1 --reset-clock"));
+        assert!(!allowed("1000", "clear --index 0 --reset-mem-clock"));
+        assert!(!allowed(
+            "1000",
+            "clear --index 0 --reset-clock --reset-mem-clock"
+        ));
+        assert!(allowed("1000", "set --index 0 --power-limit 220000"));
+        assert!(!allowed("1000", "set --index 0 --power-limit 225000"));
+        assert!(!allowed(
+            "1000",
+            "apply-with-reset --index 0 --power-limit 220000 --reset-clock"
+        ));
+    }
 
     #[test]
     fn writer_operations_have_separate_permissions() {

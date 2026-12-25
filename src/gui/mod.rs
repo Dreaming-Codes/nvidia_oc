@@ -25,8 +25,9 @@ const MINT: u32 = 0x66ecd0;
 #[command(
     version,
     about = "Open the NVIDIA OC desktop GPU tuner",
-    after_help = "Run as a regular user. Authorization defaults to pkexec, then sudo, then doas.
-Use --auth sudo or --auth doas from a terminal. Denied requests are never retried."
+    after_help = "Run as a regular user. Keep a terminal open for sudo or doas (checked in that order).
+Use --auth pkexec with an administrator-configured /etc/nvidia_oc-pkexec.json.
+Denied requests are never retried."
 )]
 struct Desktop {
     #[arg(short, long, help = "Load and save profiles at this path")]
@@ -45,7 +46,13 @@ struct Desktop {
 pub fn run() {
     let Desktop { demo, file, auth } = Desktop::parse();
     let uid = getuid();
-    if uid.is_root() || uid != geteuid() || getgid() != getegid() {
+    if uid.is_root()
+        || uid != geteuid()
+        || getgid() != getegid()
+        || ["PKEXEC_UID", "SUDO_UID", "DOAS_USER"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+    {
         eprintln!("Run the desktop as a regular user. Apply and Clear lock request authorization separately.");
         std::process::exit(1);
     }
@@ -317,9 +324,11 @@ impl Tuner {
                 match result {
                     Ok(Ok(Some(path))) => this.use_file(save, path),
                     Ok(Ok(None)) => (),
-                    _ => this.report(Err(
-                        "File picker unavailable. Start with --file PATH gui.".into()
-                    )),
+                    _ => this.report(Err(if this.demo {
+                        "File picker unavailable. Run nvidia_oc_gui --demo --file PATH.".into()
+                    } else {
+                        "File picker unavailable. Run nvidia_oc_gui --file PATH.".into()
+                    })),
                 }
                 cx.notify();
             });
@@ -404,8 +413,8 @@ impl Tuner {
         self.activity = Activity::Applying(cancel.clone());
         let auth = self.auth;
         self.report(Ok(match auth {
-            Some(AuthHelper::Sudo | AuthHelper::Doas) => "Check terminal. Esc to cancel.".into(),
-            _ => "Applying… Esc to cancel.".into(),
+            Some(AuthHelper::Pkexec) => "Applying… Esc to cancel.".into(),
+            _ => "Check terminal. Esc to cancel.".into(),
         }));
         cx.spawn(async move |this, cx| {
             let result = cx

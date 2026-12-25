@@ -111,6 +111,19 @@ struct Sets {
 
 impl Sets {
     fn validate(&self) -> Result<(), &'static str> {
+        for (min, max) in [
+            (self.min_clock, self.max_clock),
+            (self.min_mem_clock, self.max_mem_clock),
+        ] {
+            match (min, max) {
+                (None, None) => (),
+                (Some(low), Some(high)) if low <= high && high > 0 => (),
+                (Some(_), Some(_)) => {
+                    return Err("Clock limits must be ordered with a positive maximum.")
+                }
+                _ => return Err("Set both minimum and maximum clock limits."),
+            }
+        }
         if !self.p0_only {
             return Ok(());
         }
@@ -332,6 +345,29 @@ fn get_acoustic_temperature_range(device: &Device) -> (Option<u32>, Option<u32>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_checks_both_clock_pairs_before_applying_any_settings() {
+        for (min, max) in [("minClock", "maxClock"), ("minMemClock", "maxMemClock")] {
+            for entry in [
+                serde_json::json!({min: 800}),
+                serde_json::json!({max: 2200}),
+                serde_json::json!({min: 2200, max: 800}),
+                serde_json::json!({min: 0, max: 0}),
+            ] {
+                let config: Config = serde_json::from_value(serde_json::json!({
+                    "sets": {"0": {"freqOffset": 50}, "1": entry}
+                }))
+                .unwrap();
+                assert!(config.sets[&1].validate().is_err());
+            }
+            for low in [0, 800, 2200] {
+                let sets: Sets =
+                    serde_json::from_value(serde_json::json!({min: low, max: 2200})).unwrap();
+                assert!(sets.validate().is_ok());
+            }
+        }
+    }
     #[test]
     fn write_reports_bracket_each_driver_call() {
         use std::cell::RefCell;

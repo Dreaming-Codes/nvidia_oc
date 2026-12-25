@@ -702,10 +702,10 @@ fn apply_command(
         Some(AuthHelper::Pkexec) => "pkexec",
         Some(AuthHelper::Sudo) => "sudo",
         Some(AuthHelper::Doas) => "doas",
-        None => ["pkexec", "sudo", "doas"]
+        None => ["sudo", "doas"]
             .into_iter()
             .find(|name| available(name))
-            .ok_or("Install pkexec, sudo or doas to apply changes.")?,
+            .ok_or("Install sudo or doas, or configure --auth pkexec.")?,
     };
     let mut command = Command::new(helper);
     command.arg(exe).stdin(Stdio::inherit());
@@ -1010,12 +1010,13 @@ mod tests {
     #[test]
     fn desktop_starts_the_selected_helper_directly_for_cancellation() {
         let exe = Path::new("/opt/nvidia_oc_apply");
-        let helpers = ["pkexec", "sudo", "doas"];
+        let helpers = ["sudo", "doas"];
         for (i, helper) in helpers.iter().enumerate() {
             let cmd = apply_command(exe, None, |name| helpers[i..].contains(&name)).unwrap();
             assert_eq!(cmd.get_program(), *helper);
         }
         assert!(apply_command(exe, None, |_| false).is_err());
+        assert!(apply_command(exe, None, |name| name == "pkexec").is_err());
         assert_eq!(
             apply_command(exe, Some(AuthHelper::Pkexec), |_| false)
                 .unwrap()

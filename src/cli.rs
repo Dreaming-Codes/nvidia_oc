@@ -66,7 +66,7 @@ pub fn run() {
             if let Err(message) = sets.validate() {
                 clap::Error::raw(
                     clap::error::ErrorKind::ArgumentConflict,
-                    format!("--p0-only: {message}\n"),
+                    format!("{message}\n"),
                 )
                 .exit();
             }
