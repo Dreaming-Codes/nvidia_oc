@@ -163,15 +163,24 @@ impl Card {
         Ok(())
     }
 
+    fn profile_entry(&self, data: &[u8]) -> Result<Option<Sets>, String> {
+        let config: Config = serde_json::from_slice(data).map_err(|e| e.to_string())?;
+        let entry = config.sets.get(&self.index).copied();
+        if entry.is_some_and(|settings| settings.p0_only) {
+            return Err(
+                "Use the CLI for P0-only profiles. Desktop offsets apply to all states.".into(),
+            );
+        }
+        Ok(entry)
+    }
+
     pub fn load(&mut self, path: &Path) -> Result<(), String> {
         let data = fs::read(path).map_err(|e| e.to_string())?;
-        let config: Config = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-        let settings = config
-            .sets
-            .get(&self.index)
+        let settings = self
+            .profile_entry(&data)?
             .ok_or_else(|| format!("No settings for GPU {} in this file.", self.index))?;
         let mut next = self.current;
-        let imported = values(*settings);
+        let imported = values(settings);
         for i in [GPU_MIN, MEM_MIN] {
             if imported[i].is_some() != imported[i + 1].is_some() {
                 return Err("The profile needs both minimum and maximum clock limits.".into());
@@ -191,8 +200,7 @@ impl Card {
         self.validate(self.draft)?;
         let mut doc = match fs::read(path) {
             Ok(data) => {
-                serde_json::from_slice::<Config>(&data)
-                    .map_err(|e| format!("Cannot update this config. {e}"))?;
+                self.profile_entry(&data)?;
                 serde_json::from_slice(&data).map_err(|e| e.to_string())?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({"sets":{}}),
@@ -427,6 +435,23 @@ mod tests {
         other.load(&path).unwrap();
         assert_eq!(card.draft, other.draft);
         assert_ne!(other.draft, other.current);
+    }
+
+    #[test]
+    fn desktop_never_converts_p0_only_offsets_to_global_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        let profile = r#"{"sets":{"0":{"p0Only":true,"freqOffset":100}}}"#;
+        fs::write(&path, profile).unwrap();
+        let mut card = demo_card(0);
+        assert!(card.load(&path).unwrap_err().contains("P0-only"));
+        assert_eq!(card.current, card.draft);
+        assert!(card.save(&path).unwrap_err().contains("P0-only"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), profile);
+        demo_card(1).save(&path).unwrap();
+        let config: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(config.sets[&0].p0_only);
+        assert_eq!(config.sets[&0].freq_offset, Some(100));
     }
 
     #[test]
