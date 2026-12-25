@@ -1063,7 +1063,7 @@ impl Tuner {
                                 colors.accent,
                             ))
                             .child(label(name, 17., colors.text).font_weight(FontWeight::SEMIBOLD))
-                            .when(!enabled && card.current[i].is_none(), |d| {
+                            .when(!enabled && !card.changed(i), |d| {
                                 d.child(
                                     row()
                                         .id(("clear-lock", i))
@@ -1093,12 +1093,12 @@ impl Tuner {
                             .p_1()
                             .focus_visible(|d| d.border_color(rgb(colors.accent)))
                             .child(label(
-                                if unconfirmed {
+                                if !enabled && card.changed(i) {
+                                    "Clear current lock"
+                                } else if unconfirmed {
                                     "Lock unverified"
                                 } else if enabled {
                                     "Lock range"
-                                } else if card.current[i].is_some() {
-                                    "Clear current lock"
                                 } else {
                                     "No lock requested"
                                 },
@@ -1150,6 +1150,7 @@ impl Tuner {
         let card = &self.cards[self.selected];
         let count = card.change_count();
         let changed = count > 0;
+        let can_revert = changed || card.can_restage();
         let uncertain = (0..GPU_MIN).any(|i| card.unverified(i));
         let show_warning = self.status.is_empty() && (uncertain || !card.unconfirmed.is_empty());
         let status = if show_warning && uncertain {
@@ -1166,34 +1167,61 @@ impl Tuner {
             self.status.clone()
         };
         let error = show_warning || (self.error && !self.status.is_empty());
+        let message = label(
+            status,
+            13.,
+            if error {
+                colors.error
+            } else if changed || !self.status.is_empty() {
+                colors.accent
+            } else {
+                colors.muted
+            },
+        )
+        .w_full()
+        .line_clamp(if card.can_restage() { 3 } else { 4 })
+        .line_height(px(18.));
         row()
             .h(px(90.))
             .gap_2()
             .border_t_1()
             .border_color(rgb(colors.rule))
             .child(
-                label(
-                    status,
-                    13.,
-                    if error {
-                        colors.error
-                    } else if changed || !self.status.is_empty() {
-                        colors.accent
-                    } else {
-                        colors.muted
-                    },
-                )
-                .flex_1()
-                .line_height(px(18.)),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .child(message)
+                    .when(card.can_restage() && self.input.is_none(), |d| {
+                        d.child(
+                            button("restage", colors)
+                                .h(px(28.))
+                                .px_1()
+                                .text_size(px(13.))
+                                .text_color(rgb(colors.accent))
+                                .child("Restage full batch")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cards[this.selected].restage();
+                                    this.report(Ok(
+                                        "Review all changes. Apply repeats completed writes."
+                                            .into(),
+                                    ));
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
             .child(
                 button("revert", colors)
                     .child(icon("revert", colors.muted))
                     .child("Revert")
-                    .when(!changed, |d| {
+                    .when(!can_revert, |d| {
                         d.opacity(0.5).cursor_default().tab_stop(false)
                     })
-                    .when(changed, |d| {
+                    .when(can_revert, |d| {
                         d.on_click(cx.listener(|this, _, window, cx| {
                             let card = &mut this.cards[this.selected];
                             card.revert();
@@ -1302,6 +1330,7 @@ impl Render for Tuner {
         }
         let controls = div()
             .flex_1()
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()

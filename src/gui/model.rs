@@ -14,7 +14,7 @@ use std::{
     io::{self, Read},
     os::{
         fd::OwnedFd,
-        unix::fs::{fchown, MetadataExt, PermissionsExt},
+        unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -126,7 +126,13 @@ struct DemoProfile {
     demo: Config,
 }
 
+struct Batch {
+    draft: Values,
+    requested: HashSet<Setting>,
+}
+
 pub struct Card {
+    failed_batch: Option<Batch>,
     edited: [bool; 8],
     unverified: [bool; GPU_MIN],
     demo: bool,
@@ -161,6 +167,7 @@ impl Card {
         let mem_range = (0, gpu.max_clock_info(Clock::Memory).unwrap_or(16000) as i64);
         let current = read_values(&gpu);
         Some(Self {
+            failed_batch: None,
             demo: false,
             target: GpuTarget { index, uuid },
             name: gpu.name().unwrap_or_else(|_| format!("GPU {index}")),
@@ -195,13 +202,35 @@ impl Card {
     }
 
     pub fn edit(&mut self, i: usize, value: i64) {
+        self.failed_batch = None;
         self.draft[i] = Some(value);
         self.edited[i] = true;
     }
 
     pub fn revert(&mut self) {
+        self.failed_batch = None;
         self.draft = self.current;
         self.edited.fill(false);
+    }
+
+    pub fn can_restage(&self) -> bool {
+        self.failed_batch.is_some()
+    }
+
+    pub fn restage(&mut self) {
+        let Some(batch) = self.failed_batch.take() else {
+            return;
+        };
+        for setting in batch.requested {
+            let range = match setting {
+                Setting::Scalar(field) => field as usize..field as usize + 1,
+                Setting::Clock(domain) => domain.range(),
+            };
+            for i in range {
+                self.draft[i] = batch.draft[i];
+                self.edited[i] = true;
+            }
+        }
     }
 
     pub fn editable(&self, i: usize) -> bool {
@@ -281,7 +310,10 @@ impl Card {
     }
 
     pub fn load(&mut self, path: &Path) -> Result<(), String> {
-        let data = fs::read(path).map_err(|e| e.to_string())?;
+        let mut data = Vec::new();
+        open_profile(path)
+            .and_then(|mut file| file.read_to_end(&mut data))
+            .map_err(|e| e.to_string())?;
         let settings = self
             .profile_entry(&data)?
             .ok_or_else(|| format!("No settings for GPU {} in this file.", self.target.index))?;
@@ -374,7 +406,7 @@ impl Card {
     }
 
     pub fn reset_domains(&self) -> Option<&'static str> {
-        let clears = |i: usize| self.current[i].is_some() && self.draft[i].is_none();
+        let clears = |i: usize| self.changed(i) && self.draft[i].is_none();
         match (clears(GPU_MIN), clears(MEM_MIN)) {
             (true, true) => Some("core and memory clock locks"),
             (true, false) => Some("core clock lock"),
@@ -384,6 +416,7 @@ impl Card {
     }
 
     pub fn toggle_clock(&mut self, domain: ClockDomain) {
+        self.failed_batch = None;
         let i = domain.range().start;
         if self.draft[i].is_some() {
             self.draft[domain.range()].fill(None);
@@ -399,6 +432,7 @@ impl Card {
     }
 
     pub fn confirm_clear(&mut self, domain: ClockDomain) {
+        self.failed_batch = None;
         if !self.clock_changed(domain) {
             self.draft[domain.range()].fill(None);
         }
@@ -562,8 +596,19 @@ impl ProfileAccess {
     }
 }
 
+fn open_profile(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Choose a regular file for the profile."));
+    }
+    Ok(file)
+}
+
 fn read_profile(path: &Path) -> Result<Option<(Vec<u8>, ProfileAccess)>, String> {
-    let mut file = match fs::File::open(path) {
+    let mut file = match open_profile(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
@@ -606,10 +651,11 @@ impl Submission {
             .find(|c| c.target == self.target)
             .ok_or_else(|| format!("GPU {} is no longer available.", self.target.index))?;
         let success = output.status.as_ref().is_ok_and(ExitStatus::success);
+        let same_draft = matches!(self.change, Change::Apply(draft) if card.draft == draft);
         let mut pending = if output.stdout_complete {
             HashSet::new()
         } else {
-            self.requested
+            self.requested.clone()
         };
         let mut cleared = false;
         for line in output.stdout.split(|byte| *byte == b'\n') {
@@ -649,7 +695,6 @@ impl Submission {
             }
         }
         if let Change::Apply(draft) = self.change {
-            let same_draft = card.draft == draft;
             if success {
                 card.current = draft;
             }
@@ -679,10 +724,29 @@ impl Submission {
                     if !card.clock_changed(domain) {
                         card.draft[domain.range()].fill(None);
                     }
+                    if card.draft[domain.range().start].is_none() {
+                        card.edited[domain.range()].fill(false);
+                    }
                     card.unconfirmed.insert(domain);
                     card.current[domain.range()].fill(None);
                 }
                 Setting::Scalar(field) => card.unverified[field as usize] = true,
+            }
+        }
+        if let Change::Apply(draft) = self.change {
+            let reduced = self.requested.iter().any(|setting| match setting {
+                Setting::Scalar(field) => !card.changed(*field as usize),
+                Setting::Clock(domain) => !card.clock_changed(*domain),
+            });
+            if same_draft
+                && self.requested.len() > 1
+                && reduced
+                && (unconfirmed || (!success && card.change_count() > 0))
+            {
+                card.failed_batch.get_or_insert(Batch {
+                    draft,
+                    requested: self.requested,
+                });
             }
         }
         output.status?;
@@ -888,6 +952,7 @@ pub fn demo_card(index: u32) -> Card {
         None,
     ];
     Card {
+        failed_batch: None,
         demo: true,
         target: GpuTarget {
             index,
@@ -1375,6 +1440,65 @@ mod tests {
     }
 
     #[test]
+    fn restaging_restores_the_original_grant_after_a_smaller_retry_is_denied() {
+        let mut cards = [live_card(0)];
+        cards[0].edit(CORE, 75);
+        cards[0].edit(MEMORY, 200);
+        let (submission, original) = cards[0].submission(None);
+        let core = Setting::Scalar(Scalar::CoreOffset);
+        let memory = Setting::Scalar(Scalar::MemoryOffset);
+        let partial = reported_result(
+            1,
+            [
+                WriteReport::Started(core),
+                WriteReport::Applied(core),
+                WriteReport::Started(memory),
+                WriteReport::Rejected(memory),
+            ],
+        );
+        let mut readback = cards[0].current;
+        readback[CORE] = Some(70);
+        readback[POWER] = Some(210000);
+        assert!(submission
+            .finish(&mut cards, Ok(partial), Some(readback))
+            .is_err());
+        assert_eq!(parsed(&cards[0]).freq_offset, None);
+        let (retry, smaller) = cards[0].submission(None);
+        assert_ne!(smaller, original);
+        assert!(retry
+            .finish(&mut cards, Ok(child_result(1, &[])), None)
+            .is_err());
+        let card = &mut cards[0];
+        assert!(card.can_restage());
+        card.restage();
+        assert_eq!(card.current, readback);
+        assert_eq!(card.draft[POWER], Some(210000));
+        assert_eq!(card.submission(None).1, original);
+        assert!(!card.can_restage());
+        card.revert();
+        assert_eq!(card.change_count(), 0);
+    }
+
+    #[test]
+    fn new_edits_and_revert_discard_the_failed_batch() {
+        for action in 0..3 {
+            let mut cards = [live_card(0)];
+            cards[0].toggle_clock(ClockDomain::Core);
+            cards[0].toggle_clock(ClockDomain::Memory);
+            let submission = cards[0].submission(None).0;
+            let result = child_result(1, &[ClockDomain::Core]);
+            assert!(submission.finish(&mut cards, Ok(result), None).is_err());
+            assert!(cards[0].can_restage());
+            match action {
+                0 => cards[0].edit(CORE, 50),
+                1 => cards[0].toggle_clock(ClockDomain::Memory),
+                _ => cards[0].revert(),
+            }
+            assert!(!cards[0].can_restage());
+        }
+    }
+
+    #[test]
     fn incomplete_readback_after_failure_allows_retry() {
         let mut card = demo_card(0);
         card.draft[CORE] = Some(75);
@@ -1744,7 +1868,7 @@ mod tests {
         cards[0].draft[TEMP] = Some(76);
         let (submission, args) = cards[0].submission(None);
         assert_eq!(args[0], "apply-with-reset");
-        let (sets, resets) = parse_submission(&cards[0], args);
+        let (sets, resets) = parse_submission(&cards[0], args.clone());
         assert_eq!(sets.target_temp, Some(76));
         assert!(resets.reset_clock && resets.reset_mem_clock);
         let temp = Setting::Scalar(Scalar::TargetTemperature);
@@ -1779,6 +1903,62 @@ mod tests {
                 }
             )
         );
+        cards[0].restage();
+        assert_eq!(cards[0].submission(None).1, args);
+        assert_eq!(
+            cards[0].reset_domains(),
+            Some("core and memory clock locks")
+        );
+    }
+
+    #[test]
+    fn interrupted_reset_requires_explicit_restage_even_after_repeated_failure() {
+        let mut cards = [live_card(0)];
+        cards[0].current[GPU_MIN..MEM_MIN].copy_from_slice(&[Some(800), Some(2000)]);
+        cards[0].edit(POWER, 220000);
+        let original = cards[0].submission(None).1;
+        let power = Setting::Scalar(Scalar::PowerLimit);
+        let reset = Setting::Clock(ClockDomain::Core);
+        for _ in 0..2 {
+            let (submission, args) = cards[0].submission(None);
+            assert_eq!(args, original);
+            assert_eq!(cards[0].reset_domains(), Some("core clock lock"));
+            let interrupted = reported_result(
+                1,
+                [
+                    WriteReport::Started(power),
+                    WriteReport::Applied(power),
+                    WriteReport::Started(reset),
+                ],
+            );
+            assert!(submission
+                .finish(&mut cards, Ok(interrupted), None)
+                .is_err());
+            assert!(cards[0].unconfirmed.contains(&ClockDomain::Core));
+            assert_eq!(cards[0].reset_domains(), None);
+            assert_eq!(cards[0].change_count(), 0);
+            assert!(cards[0].can_restage());
+            cards[0].restage();
+        }
+    }
+
+    #[test]
+    fn profile_actions_reject_named_pipes_and_links_to_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let pipe = directory.path().join("pipe");
+        let link = directory.path().join("link");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &pipe,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        let mut card = live_card(0);
+        for path in [&pipe, &link] {
+            assert!(card.load(path).unwrap_err().contains("regular file"));
+            assert!(card.save(path).unwrap_err().contains("regular file"));
+        }
     }
 
     #[test]

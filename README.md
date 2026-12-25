@@ -39,7 +39,7 @@ When an offset, power limit or temperature target is unavailable or outside the 
 
 Save checks the combined clock ranges before replacing the file. If the driver cannot report a maximum, the app uses a fallback of 4000 MHz for the core or 16000 MHz for memory. In that case, validation cannot confirm the GPU’s actual maximum. If a range is incomplete, reversed or outside the app’s limits, set a valid range in the draft or correct the JSON.
 
-Save follows symbolic links and preserves the existing file’s owner, group, permissions and POSIX access ACL. If it cannot preserve those settings, the replacement would change the SELinux label, or the file has multiple hard links, choose a separate file. The app uses an advisory directory lock and rechecks the profile before replacing it. Only writers that honor the same lock are serialized. Avoid editing the file in another tool during a save because a change after the final check can be overwritten.
+Desktop profiles must be regular files. Load and Save follow symbolic links and reject named pipes. Save preserves the existing file’s owner, group, permissions and POSIX access ACL. If it cannot preserve those settings, the replacement would change the SELinux label, or the file has multiple hard links, choose a separate file. The app uses an advisory directory lock and rechecks the profile before replacing it. Only writers that honor the same lock are serialized. Avoid editing the file in another tool during a save because a change after the final check can be overwritten.
 
 Driver support varies. A reported range does not guarantee stability. Make small changes and check the result. NVML applies settings in sequence, so a failed operation can leave earlier changes in place. After a partial failure, **Revert** discards pending edits and keeps confirmed changes visible. The app uses the driver’s readback when available and keeps the last confirmed write otherwise.
 
@@ -61,14 +61,18 @@ The writer verifies the UUID on the selected NVML device before writing. If the 
 
 PolicyKit is opt-in. To use `./target/debug/nvidia_oc_gui --auth pkexec`, an administrator must also configure `/etc/nvidia_oc-pkexec.json`. Use a regular file owned by root with mode `0600`. The writer rejects symbolic links and files writable by the group or others. It checks the invoking UID supplied by `pkexec` and the complete argument list on every request, even if PolicyKit remembers a previous authorization. Missing or invalid rules deny the request.
 
-**Plan recovery before granting a combined operation.** If the power limit succeeds, it stays applied even if the core lock reset fails. Check the reset result before retrying.
+**Plan recovery for multi-setting requests.** After a partial failure, **Apply changes** sends only pending edits. For example, if the core offset succeeds and the memory offset fails, the retry requests only the memory offset. An exact grant for both offsets together does not authorize that smaller request.
+
+If it is safe to repeat the whole request, choose **Restage full batch** before editing, loading a profile or reverting. This restores the original values for review without writing to the GPU. Check any unverified results first. **Apply changes** requests authorization again and repeats completed writes. The app asks for confirmation again if the batch includes a reset. If repeating the batch would be unsafe, use a separately authorized request or ask an administrator to finish the remaining changes.
+
+**To retry a reset on its own**, check the reset result first. For example, if the power limit succeeds, it stays applied even if the core lock reset fails.
 
 - If the writer reports a rejection or its complete report shows the reset never started, the reset remains pending. With no other edits, **Apply changes** sends only `clear`.
 - If the reset started without a confirmed result, or the writer’s output was incomplete, check for **Lock unverified**. Verify the GPU and use **Clear lock…** if the lock still needs to be removed. **Apply changes** does not retry an unverified reset automatically.
 
 Both recovery paths require permission for a standalone clear under the selected helper. A combined grant alone does not provide it.
 
-Replace `GPU-EXAMPLE` with the full UUID in both entries. The example below lets UID 1000 apply a 220 W limit and clear the core lock on GPU 0 together. The second entry permits the remaining clear independently, even outside recovery. Include it only if the user may clear that lock at any time. Otherwise arrange for an administrator to verify the GPU and finish the reset. Each array is a complete request in argument order, without the executable name.
+Replace `GPU-EXAMPLE` with the full UUID in both entries. The example below lets UID 1000 apply a 220 W limit and clear the core lock on GPU 0 together. The second entry permits the remaining clear independently, even outside recovery. Include it only if the user may clear that lock at any time. Each array is a complete request in argument order, without the executable name.
 
 ```json
 {
@@ -118,7 +122,7 @@ Power limits, clock locks, and target temperature apply to the whole GPU. Set th
 
 Older versions silently skipped a clock range missing one endpoint. Now a single invalid entry stops the whole profile before any GPU is changed. That includes power and temperature settings for other GPUs. The example service below uses explicit `set` arguments and does not read a profile.
 
-Before replacing the installed binary, run the new build against each startup profile. The following command checks the default path. Substitute the actual path if your service uses `--file`.
+Before replacing the installed binary, run the new build against each startup profile. Do this even if desktop Save succeeded, since Save can leave incomplete clock pairs on other GPUs untouched. The following command checks the default path. Substitute the actual path if your service uses `--file`.
 
 ```bash
 ./target/debug/nvidia_oc --file /etc/nvidia_oc.json check
