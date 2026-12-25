@@ -64,7 +64,7 @@ enum Commands {
     },
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 enum ClockDomain {
     Core,
     Memory,

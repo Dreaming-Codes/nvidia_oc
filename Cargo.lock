@@ -3350,6 +3350,7 @@ dependencies = [
  "gpui_platform",
  "nvml-wrapper",
  "nvml-wrapper-sys",
+ "rustix",
  "serde",
  "serde_json",
  "sudo2",

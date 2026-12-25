@@ -6,7 +6,7 @@ NVIDIA_OC tunes NVIDIA GPUs on Linux using NVML. It includes a command-line tool
 
 [![NVIDIA_OC in dark mode with live graphs and four pending tuning changes](docs/tuning.png)](docs/walkthrough.mp4?raw=true)
 
-[Watch the 55-second walkthrough](docs/walkthrough.mp4?raw=true) to see both themes, clock locks, keyboard confirmation, GPU switching and JSON profiles in demo mode.
+[Watch the 58-second walkthrough](docs/walkthrough.mp4?raw=true) to see both themes, clock locks, keyboard confirmation, GPU switching and JSON profiles in demo mode.
 
 Build with stable Rust, pkg-config, the development libraries for Fontconfig, XCB, xkbcommon and xkbcommon-x11, and a Vulkan-capable graphics stack. On NixOS, run `nix-shell` in the repository first.
 
@@ -24,9 +24,11 @@ To explore the controls with two simulated GPUs and no hardware access, run
 - **Revert** discards pending edits. **Apply changes** runs the CLI for the selected GPU and requests authorization through PolicyKit when available. Start the app from a terminal if you use sudo or doas instead. Keep the desktop app unprivileged.
 - **Save** writes the draft to a JSON profile and preserves other GPU entries. **Load** stages the selected GPU's settings for review. To use one file without a desktop file picker, run `cargo run --features gui -- --file ./profile.json gui`.
 
+Save follows symbolic links and preserves the existing file’s owner, group, permissions and POSIX access ACL. If it cannot preserve those settings or the file has multiple hard links, choose a separate file. The app uses an advisory directory lock and rechecks the profile before replacing it. Only writers that honor the same lock are serialized. Avoid editing the file in another tool during a save because a change after the final check can be overwritten.
+
 Driver support varies. A reported range does not guarantee stability. Make small changes and check the result. NVML applies settings in sequence, so a failed operation can leave earlier changes in place. After a partial failure, **Revert** discards the remaining edits and keeps successful clock changes visible. You can then clear those locks separately.
 
-The app stays open while Apply runs. If a session ends with a lock still active, check which GPU and clock you want to reset. For GPU 0, run `nvidia_oc set --index 0 --reset-clock` for the core or `nvidia_oc set --index 0 --reset-mem-clock` for memory. Each command clears the current lock, including one set by another app.
+The app stays open while Apply runs. If a session ends with a lock still active, reopen **Clock locks**, verify the GPU and choose **Clear lock…** beside the affected clock. This leaves pending edits unapplied. From the CLI, for GPU 0, run `nvidia_oc set --index 0 --reset-clock` for the core or `nvidia_oc set --index 0 --reset-mem-clock` for memory. Both interfaces clear the current lock, including one set by another app.
 
 ## Command-line example
 

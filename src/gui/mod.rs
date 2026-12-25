@@ -4,6 +4,7 @@ mod theme;
 
 use theme::{Palette, Theme};
 
+use crate::ClockDomain;
 use gpui::{
     div, prelude::*, px, relative, rgb, size, App, Bounds, Context, Div, FocusHandle, FontWeight,
     MouseButton, PathPromptOptions, Pixels, QuitMode, Stateful, TitlebarOptions, Window,
@@ -82,8 +83,14 @@ fn button(id: &'static str, colors: &'static Palette) -> Stateful<Div> {
 enum Activity {
     Idle,
     PickingFile,
-    Confirming(&'static str),
+    Confirming(Reset),
     Applying,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reset {
+    Pending(&'static str),
+    Only(ClockDomain),
 }
 
 struct Tuner {
@@ -139,7 +146,7 @@ impl Tuner {
             menu: false,
             activity: Activity::Idle,
             reset_buttons: std::array::from_fn(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
-            apply_button: cx.focus_handle().tab_index(0).tab_stop(true),
+            apply_button: cx.focus_handle().tab_index(0),
             status: String::new(),
             error: false,
             focus,
@@ -308,27 +315,36 @@ impl Tuner {
         if let Err(e) = card.validate(card.draft) {
             self.report(Err(e));
         } else if let Some(domains) = card.reset_domains() {
-            self.activity = Activity::Confirming(domains);
-            self.dragging = None;
-            window.focus(&self.reset_buttons[0], cx);
+            self.confirm_reset(Reset::Pending(domains), window, cx);
         } else {
-            self.submit(cx);
+            self.submit(None, cx);
         }
         cx.notify();
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
-        let card = &mut self.cards[self.selected];
-        if self.demo {
-            card.current = card.draft;
-            self.report(Ok("Applied in demo mode".into()));
+    fn confirm_reset(&mut self, reset: Reset, window: &mut Window, cx: &mut Context<Self>) {
+        if self.activity != Activity::Idle {
             return;
         }
-        let submission = Submission {
-            index: card.index,
-            draft: card.draft,
-        };
-        let args = card.args();
+        self.menu = false;
+        self.activity = Activity::Confirming(reset);
+        self.dragging = None;
+        window.focus(&self.reset_buttons[0], cx);
+        cx.notify();
+    }
+
+    fn submit(&mut self, clear_only: Option<ClockDomain>, cx: &mut Context<Self>) {
+        let card = &mut self.cards[self.selected];
+        let (submission, args) = card.submission(clear_only);
+        if self.demo {
+            if clear_only.is_some() {
+                self.report(Ok("Lock cleared in demo mode".into()));
+            } else {
+                card.current = card.draft;
+                self.report(Ok("Applied in demo mode".into()));
+            }
+            return;
+        }
         self.activity = Activity::Applying;
         self.report(Ok("Applying changes…".into()));
         cx.spawn(async move |this, cx| {
@@ -338,10 +354,14 @@ impl Tuner {
                 let readback = this
                     .nvml
                     .as_ref()
+                    .filter(|_| clear_only.is_none())
                     .and_then(|n| n.device_by_index(submission.index).ok())
                     .map(|gpu| Card::read(submission.index, gpu).current);
                 let status = submission.finish(&mut this.cards, result, readback);
-                this.report(status);
+                this.report(match clear_only {
+                    Some(_) => status.map(|_| "Clock lock cleared".into()),
+                    None => status,
+                });
                 cx.notify();
             });
         })
@@ -349,24 +369,39 @@ impl Tuner {
     }
 
     fn answer_reset(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.activity, Activity::Confirming(_)) {
+        let Activity::Confirming(reset) = self.activity else {
             return;
-        }
+        };
         self.activity = Activity::Idle;
-        window.focus(&self.apply_button, cx);
+        let clear_only = match reset {
+            Reset::Pending(_) => {
+                window.focus(&self.apply_button, cx);
+                None
+            }
+            Reset::Only(domain) => {
+                window.focus(&self.focus, cx);
+                Some(domain)
+            }
+        };
         if clear {
-            self.submit(cx);
+            self.submit(clear_only, cx);
         }
         cx.notify();
     }
 
-    fn reset_dialog(&self, domains: &str, cx: &mut Context<Self>) -> Div {
+    fn reset_dialog(&self, reset: Reset, cx: &mut Context<Self>) -> Div {
         let colors = self.theme.colors();
         let index = self.cards[self.selected].index;
-        let warning = if self.demo {
-            "This clears the simulated lock and applies all pending changes in demo mode."
-        } else {
-            "This clears the current lock even if another app set it. Other pending changes will also be applied."
+        let domains = match reset {
+            Reset::Pending(domains) => domains,
+            Reset::Only(ClockDomain::Core) => "core clock lock",
+            Reset::Only(ClockDomain::Memory) => "memory clock lock",
+        };
+        let warning = match (reset, self.demo) {
+            (Reset::Only(_), true) => "This clears only the simulated lock. Pending edits stay unapplied.",
+            (Reset::Only(_), false) => "The driver cannot report existing locks. This clears the current lock even if another app set it. Pending edits stay unapplied.",
+            (Reset::Pending(_), true) => "This clears the simulated lock and applies all pending changes in demo mode.",
+            (Reset::Pending(_), false) => "This clears the current lock even if another app set it. Other pending changes will also be applied.",
         };
         row()
             .absolute()
@@ -410,7 +445,10 @@ impl Tuner {
                                     .focus(|d| d.border_color(rgb(0x229ce3)))
                                     .bg(rgb(colors.accent))
                                     .text_color(rgb(colors.on_accent))
-                                    .child("Clear and apply")
+                                    .child(match reset {
+                                        Reset::Pending(_) => "Clear and apply",
+                                        Reset::Only(_) => "Clear lock",
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.answer_reset(true, window, cx)
                                     })),
@@ -921,10 +959,10 @@ impl Tuner {
         let colors = self.theme.colors();
         let card = &self.cards[self.selected];
         let enabled = card.draft[i].is_some();
-        let name = if i == GPU_MIN {
-            "Core clock"
+        let (name, domain) = if i == GPU_MIN {
+            ("Core clock", ClockDomain::Core)
         } else {
-            "Memory clock"
+            ("Memory clock", ClockDomain::Memory)
         };
         div()
             .flex()
@@ -940,7 +978,24 @@ impl Tuner {
                                 if i == GPU_MIN { "core" } else { "memory" },
                                 colors.accent,
                             ))
-                            .child(label(name, 17., colors.text).font_weight(FontWeight::SEMIBOLD)),
+                            .child(label(name, 17., colors.text).font_weight(FontWeight::SEMIBOLD))
+                            .when(!enabled && card.current[i].is_none(), |d| {
+                                d.child(
+                                    row()
+                                        .id(("clear-lock", i))
+                                        .tab_index(0)
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .hover(|d| d.bg(rgb(colors.hover)))
+                                        .focus_visible(|d| d.bg(rgb(colors.hover)))
+                                        .child(label("Clear lock…", 13., colors.accent))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.confirm_reset(Reset::Only(domain), window, cx);
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         row()
@@ -1067,16 +1122,14 @@ impl Tuner {
             )
             .child(
                 button("apply", colors)
-                    .track_focus(&self.apply_button)
+                    .track_focus(&self.apply_button.clone().tab_stop(changed))
                     .h(px(44.))
                     .px(px(18.))
                     .bg(rgb(colors.accent))
                     .text_color(rgb(colors.on_accent))
                     .child(icon("check", colors.on_accent))
                     .child("Apply changes")
-                    .when(!changed, |d| {
-                        d.opacity(0.7).cursor_default().tab_stop(false)
-                    })
+                    .when(!changed, |d| d.opacity(0.7).cursor_default())
                     .when(changed, |d| {
                         d.on_click(cx.listener(|this, _, window, cx| this.apply(window, cx)))
                     }),

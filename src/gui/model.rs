@@ -5,6 +5,8 @@ use nvml_wrapper::{
 };
 use std::{
     fs,
+    io::{self, Read},
+    os::unix::fs::{fchown, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -38,6 +40,15 @@ const FLAGS: [&str; 8] = [
 
 pub type Values = [Option<i64>; 8];
 pub type Sample = [Option<u32>; 5];
+
+impl ClockDomain {
+    fn reset_flag(self) -> &'static str {
+        match self {
+            Self::Core => "--reset-clock",
+            Self::Memory => "--reset-mem-clock",
+        }
+    }
+}
 
 fn values(s: Sets) -> Values {
     [
@@ -212,7 +223,7 @@ impl Card {
             .map_err(|e| format!("Cannot lock profile directory. Try saving again. {e}"))?;
         let original = read_profile(&path)?;
         let mut doc = match &original {
-            Some(data) => {
+            Some((data, _)) => {
                 self.profile_entry(data)?;
                 serde_json::from_slice(data).map_err(|e| e.to_string())?
             }
@@ -235,6 +246,11 @@ impl Card {
         doc["sets"][self.index.to_string()] = entry;
         let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut file, &doc).map_err(|e| e.to_string())?;
+        if let Some((_, access)) = &original {
+            access
+                .apply(file.as_file())
+                .map_err(|e| format!("Cannot preserve profile permissions. {e}"))?;
+        }
         if profile_destination(requested)? != path || read_profile(&path)? != original {
             return Err("The profile changed during save. Reload it and try again.".into());
         }
@@ -252,13 +268,22 @@ impl Card {
         }
     }
 
-    pub fn args(&self) -> Vec<String> {
+    pub fn submission(&self, clear_only: Option<ClockDomain>) -> (Submission, Vec<String>) {
         let mut args = vec![
             "set".into(),
             "--index".into(),
             self.index.to_string(),
             "--report-clocks".into(),
         ];
+        let mut submission = Submission {
+            index: self.index,
+            draft: self.draft,
+        };
+        if let Some(domain) = clear_only {
+            submission.draft = self.current;
+            args.push(domain.reset_flag().into());
+            return (submission, args);
+        }
         for (i, flag) in FLAGS.iter().take(GPU_MIN).enumerate() {
             if self.current[i] != self.draft[i] {
                 if let Some(value) = self.draft[i] {
@@ -267,7 +292,7 @@ impl Card {
             }
         }
         // NVML requires both endpoints even when only one changed.
-        for (i, reset) in [(GPU_MIN, "--reset-clock"), (MEM_MIN, "--reset-mem-clock")] {
+        for (i, domain) in [(GPU_MIN, ClockDomain::Core), (MEM_MIN, ClockDomain::Memory)] {
             if self.current[i..=i + 1] == self.draft[i..=i + 1] {
                 continue;
             }
@@ -279,10 +304,10 @@ impl Card {
                     b.to_string(),
                 ]);
             } else {
-                args.push(reset.into());
+                args.push(domain.reset_flag().into());
             }
         }
-        args
+        (submission, args)
     }
 }
 
@@ -294,12 +319,70 @@ fn profile_destination(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn read_profile(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match fs::read(path) {
-        Ok(data) => Ok(Some(data)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
+const ACCESS_ACL: &str = "system.posix_acl_access";
+
+#[derive(PartialEq, Eq)]
+struct ProfileAccess {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    acl: Option<Vec<u8>>,
+}
+
+impl ProfileAccess {
+    fn read(file: &fs::File) -> io::Result<Self> {
+        use rustix::io::Errno;
+        let metadata = file.metadata()?;
+        if metadata.nlink() > 1 {
+            return Err(io::Error::other(
+                "Profile has multiple hard links. Save to a separate file.",
+            ));
+        }
+        let mut bytes = vec![0; 65536];
+        let acl = match rustix::fs::fgetxattr(file, ACCESS_ACL, &mut bytes[..]) {
+            Ok(len) => {
+                bytes.truncate(len);
+                Some(bytes)
+            }
+            Err(Errno::NODATA | Errno::OPNOTSUPP) => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            mode: metadata.mode() & 0o7777,
+            acl,
+        })
     }
+
+    fn apply(&self, file: &fs::File) -> io::Result<()> {
+        let initial = Self::read(file)?;
+        if self.uid != initial.uid || self.gid != initial.gid {
+            fchown(file, Some(self.uid), Some(self.gid))?;
+        }
+        if let Some(acl) = &self.acl {
+            rustix::fs::fsetxattr(file, ACCESS_ACL, acl, rustix::fs::XattrFlags::empty())?;
+        } else if initial.acl.is_some() {
+            rustix::fs::fremovexattr(file, ACCESS_ACL)?;
+        }
+        file.set_permissions(fs::Permissions::from_mode(self.mode))?;
+        if Self::read(file)? != *self {
+            return Err(io::Error::other("File access would change."));
+        }
+        Ok(())
+    }
+}
+
+fn read_profile(path: &Path) -> Result<Option<(Vec<u8>, ProfileAccess)>, String> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let access = ProfileAccess::read(&file).map_err(|e| e.to_string())?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).map_err(|e| e.to_string())?;
+    Ok(Some((data, access)))
 }
 
 pub struct Submission {
@@ -451,7 +534,11 @@ mod tests {
     use clap::Parser;
 
     fn parsed(card: &Card) -> Sets {
-        let args = std::iter::once("nvidia_oc".to_owned()).chain(card.args());
+        parse_submission(card, card.submission(None).1)
+    }
+
+    fn parse_submission(card: &Card, args: Vec<String>) -> Sets {
+        let args = std::iter::once("nvidia_oc".to_owned()).chain(args);
         let Some(Commands::Set {
             index,
             sets,
@@ -476,6 +563,33 @@ mod tests {
             status: std::process::ExitStatus::from_raw(code << 8),
             stdout,
             stderr: b"Failed to apply a later setting".to_vec(),
+        }
+    }
+
+    #[test]
+    fn recovery_clears_only_the_selected_clock_and_keeps_unsubmitted_edits() {
+        for domain in [ClockDomain::Core, ClockDomain::Memory] {
+            let mut card = demo_card(1);
+            card.draft[CORE] = Some(125);
+            let draft = card.draft;
+            let (submission, args) = card.submission(Some(domain));
+            assert_eq!(
+                parse_submission(&card, args),
+                Sets {
+                    reset_clock: domain == ClockDomain::Core,
+                    reset_mem_clock: domain == ClockDomain::Memory,
+                    ..Default::default()
+                }
+            );
+            submission
+                .finish(
+                    std::slice::from_mut(&mut card),
+                    Ok(child_result(0, &[domain])),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(card.current, demo_card(1).current);
+            assert_eq!(card.draft, draft);
         }
     }
 
@@ -611,6 +725,34 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn saving_never_splits_hard_linked_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        let startup = dir.path().join("startup.json");
+        demo_card(0).save(&path).unwrap();
+        fs::hard_link(&path, &startup).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert!(demo_card(1).save(&path).unwrap_err().contains("hard link"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&startup).unwrap(), original);
+    }
+
+    #[test]
+    fn replacing_a_shared_profile_preserves_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        demo_card(0).save(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        demo_card(1).save(&path).unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        demo_card(1).load(&path).unwrap();
     }
 
     #[test]
