@@ -14,6 +14,10 @@ Build with stable Rust, pkg-config, the development libraries for Fontconfig, XC
 cargo run --features gui -- gui
 ```
 
+Run the desktop app as a regular user. If the app finds `pkexec` on your `PATH`, **Apply changes** and **Clear lock…** on a real GPU require PolicyKit authorization, even when you start the app from a terminal. If you cancel or PolicyKit denies the request, the app won’t retry with another helper.
+
+If your system uses `sudo` or `doas` for GPU changes, run [`nvidia_oc set`](#command-line-example) directly in a terminal. The CLI looks for `sudo`, then `doas`, then `pkexec` and uses the first one it finds. The desktop app lets the CLI choose only when it cannot find `pkexec`.
+
 To explore the controls with two simulated GPUs and no hardware access, run
 `cargo run --features gui -- gui --demo`.
 
@@ -23,7 +27,7 @@ Demo mode saves separate JSON profiles under a top-level `demo` key. The file pi
 - Select a GPU to see its temperature, clocks, power draw and load. Each GPU keeps its own draft.
 - Drag a slider or click its value and type a number. Press Enter to accept, Escape to cancel or use the arrow keys for fine adjustments. Power is shown in watts and stored in milliwatts. The power slider uses the configured limit. If the driver only reports the effective cap at startup, the slider starts disabled and **Save** preserves any existing power limit.
 - **Clock locks** sets a minimum and maximum for the core and memory independently. NVML does not report existing lock ranges. The switches track locks requested in this session. Turning off an applied switch and applying again clears the GPU’s current lock for that clock, even if another app has replaced it. The app asks for confirmation before clearing a hardware lock.
-- **Revert** discards pending edits. **Apply changes** sends settings you enter or load even when they match the displayed values. Editing either clock limit sends both ends of that range. This lets you restore a setting changed by another app. The CLI requests authorization through PolicyKit when available. Start the app from a terminal if you use sudo or doas instead. Keep the desktop app unprivileged.
+- **Revert** discards pending edits. **Apply changes** sends settings you enter or load even when they match the displayed values. Editing either clock limit sends both ends of that range. This lets you restore a setting changed by another app.
 - **Save** updates the selected GPU’s profile with the values in the draft. It keeps existing clock ranges and other settings missing from the draft, along with all other GPU entries. Clearing a hardware lock does not delete the saved range. To omit that range, save to a new file or remove both limits from the JSON. **Load** stages the selected GPU’s settings for review. To use one file without a desktop file picker, run `cargo run --features gui -- --file ./profile.json gui`.
 
 When an offset, power limit or temperature target is unavailable or outside the supported range, Save skips the unedited value and preserves any existing entry. Load checks every supplied setting, so an existing profile may still need editing before it can be loaded on this GPU.

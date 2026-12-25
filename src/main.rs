@@ -36,6 +36,11 @@ struct Cli {
 enum Commands {
     /// Open the desktop GPU tuner
     #[cfg(feature = "gui")]
+    #[command(
+        after_help = "Run the GUI as a regular user. If pkexec is on PATH, changing GPU settings\n\
+                      or clearing locks requires PolicyKit authorization even from a terminal.\n\
+                      The GUI does not retry denied requests. For sudo or doas, run 'nvidia_oc set'."
+    )]
     Gui {
         /// Use simulated GPUs without accessing hardware
         #[arg(long)]
