@@ -11,7 +11,10 @@ use nvml_wrapper_sys::bindings::{
     nvmlTemperatureThresholds_enum_NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_MIN, NvmlLib,
 };
 use serde::Deserialize;
-use std::{collections::HashMap, io};
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+};
 
 mod p0;
 
@@ -64,10 +67,34 @@ enum Commands {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
 enum ClockDomain {
     Core,
     Memory,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+enum ClockReport {
+    Started(ClockDomain),
+    Applied(ClockDomain),
+    Rejected(ClockDomain),
+}
+
+impl ClockDomain {
+    fn write(
+        self,
+        report: &mut impl FnMut(ClockReport),
+        change: impl FnOnce() -> Result<(), NvmlError>,
+    ) -> Result<(), NvmlError> {
+        report(ClockReport::Started(self));
+        let result = change();
+        report(if result.is_ok() {
+            ClockReport::Applied(self)
+        } else {
+            ClockReport::Rejected(self)
+        });
+        result
+    }
 }
 
 #[derive(Args, Debug, Deserialize, serde::Serialize, Default, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +167,7 @@ impl Sets {
         Ok(())
     }
 
-    fn apply(&self, device: &mut Device, mut clock_applied: impl FnMut(ClockDomain)) {
+    fn apply(&self, device: &mut Device, mut report: impl FnMut(ClockReport)) {
         if self.p0_only {
             p0::apply(device, self.freq_offset, self.mem_offset)
                 .unwrap_or_else(|error| panic!("Failed to apply P0 offsets: {error}"));
@@ -184,36 +211,36 @@ impl Sets {
         }
 
         if let (Some(min_clock), Some(max_clock)) = (self.min_clock, self.max_clock) {
-            device
-                .set_gpu_locked_clocks(
-                    nvml_wrapper::enums::device::GpuLockedClocksSetting::Numeric {
-                        min_clock_mhz: min_clock,
-                        max_clock_mhz: max_clock,
-                    },
-                )
+            ClockDomain::Core
+                .write(&mut report, || {
+                    device.set_gpu_locked_clocks(
+                        nvml_wrapper::enums::device::GpuLockedClocksSetting::Numeric {
+                            min_clock_mhz: min_clock,
+                            max_clock_mhz: max_clock,
+                        },
+                    )
+                })
                 .expect("Failed to set GPU min and max clocks");
-            clock_applied(ClockDomain::Core);
         }
 
         if let (Some(min_mem_clock), Some(max_mem_clock)) = (self.min_mem_clock, self.max_mem_clock)
         {
-            device
-                .set_mem_locked_clocks(min_mem_clock, max_mem_clock)
+            ClockDomain::Memory
+                .write(&mut report, || {
+                    device.set_mem_locked_clocks(min_mem_clock, max_mem_clock)
+                })
                 .expect("Failed to set GPU min and max memory clocks");
-            clock_applied(ClockDomain::Memory);
         }
 
         if self.reset_clock {
-            device
-                .reset_gpu_locked_clocks()
+            ClockDomain::Core
+                .write(&mut report, || device.reset_gpu_locked_clocks())
                 .expect("Failed to release GPU clocks");
-            clock_applied(ClockDomain::Core);
         }
         if self.reset_mem_clock {
-            device
-                .reset_mem_locked_clocks()
+            ClockDomain::Memory
+                .write(&mut report, || device.reset_mem_locked_clocks())
                 .expect("Failed to release memory clocks");
-            clock_applied(ClockDomain::Memory);
         }
         if let Some(target_temp) = self.target_temp {
             if let Err(e) = set_acoustic_temperature(device, target_temp) {
@@ -266,9 +293,12 @@ fn main() {
 
             let mut device = nvml.device_by_index(*index).expect("Failed to get GPU");
 
-            sets.apply(&mut device, |domain| {
+            sets.apply(&mut device, |report| {
                 if *report_clocks {
-                    println!("{}", serde_json::to_string(&domain).unwrap());
+                    let mut out = io::stdout().lock();
+                    writeln!(out, "{}", serde_json::to_string(&report).unwrap())
+                        .and_then(|_| out.flush())
+                        .expect("Failed to report clock change");
                 }
             });
             if !report_clocks {
@@ -492,6 +522,33 @@ mod tests {
             unreachable!()
         };
         sets
+    }
+
+    #[test]
+    fn clock_reports_bracket_each_driver_call() {
+        use std::cell::RefCell;
+        let domain = ClockDomain::Core;
+        for success in [true, false] {
+            let reports = RefCell::new(Vec::new());
+            let result = domain.write(&mut |event| reports.borrow_mut().push(event), || {
+                assert_eq!(*reports.borrow(), [ClockReport::Started(domain)]);
+                if success {
+                    Ok(())
+                } else {
+                    Err(NvmlError::InvalidArg)
+                }
+            });
+            assert_eq!(result.is_ok(), success);
+            let expected = if success {
+                ClockReport::Applied(domain)
+            } else {
+                ClockReport::Rejected(domain)
+            };
+            assert_eq!(
+                reports.into_inner(),
+                [ClockReport::Started(domain), expected]
+            );
+        }
     }
 
     #[test]

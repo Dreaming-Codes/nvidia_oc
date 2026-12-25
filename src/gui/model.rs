@@ -1,9 +1,13 @@
-use crate::{get_acoustic_temperature, get_acoustic_temperature_range, ClockDomain, Config, Sets};
+use crate::{
+    get_acoustic_temperature, get_acoustic_temperature_range, ClockDomain, ClockReport, Config,
+    Sets,
+};
 use nvml_wrapper::{
     enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor},
     Device, Nvml,
 };
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Read},
     os::unix::fs::{fchown, MetadataExt, PermissionsExt},
@@ -41,7 +45,20 @@ const FLAGS: [&str; 8] = [
 pub type Values = [Option<i64>; 8];
 pub type Sample = [Option<u32>; 5];
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    KeptExistingValues,
+}
+
 impl ClockDomain {
+    fn range(self) -> std::ops::Range<usize> {
+        match self {
+            Self::Core => GPU_MIN..GPU_MIN + 2,
+            Self::Memory => MEM_MIN..MEM_MIN + 2,
+        }
+    }
+
     fn reset_flag(self) -> &'static str {
         match self {
             Self::Core => "--reset-clock",
@@ -88,6 +105,7 @@ pub struct Card {
     pub name: String,
     pub current: Values,
     pub draft: Values,
+    pub unconfirmed: HashSet<ClockDomain>,
     pub ranges: [(i64, i64); 8],
 }
 
@@ -126,6 +144,7 @@ impl Card {
             name: gpu.name().unwrap_or_else(|_| format!("GPU {index}")),
             current,
             draft: current,
+            unconfirmed: HashSet::new(),
             ranges: [
                 offset(Clock::Graphics, (-500, 500)),
                 offset(Clock::Memory, (-2000, 2000)),
@@ -211,7 +230,7 @@ impl Card {
         Ok(())
     }
 
-    pub fn save(&self, requested: &Path) -> Result<(), String> {
+    pub fn save(&self, requested: &Path) -> Result<SaveOutcome, String> {
         self.validate(self.draft)?;
         let path = profile_destination(requested)?;
         let directory = path
@@ -222,14 +241,18 @@ impl Card {
         lock.try_lock()
             .map_err(|e| format!("Cannot lock profile directory. Try saving again. {e}"))?;
         let original = read_profile(&path)?;
+        let mut v = self.draft;
         let mut doc = match &original {
             Some((data, _)) => {
-                self.profile_entry(data)?;
+                if let Some(existing) = self.profile_entry(data)? {
+                    for (field, saved) in v.iter_mut().zip(values(existing)) {
+                        *field = field.or(saved);
+                    }
+                }
                 serde_json::from_slice(data).map_err(|e| e.to_string())?
             }
             None => serde_json::json!({"sets":{}}),
         };
-        let v = self.draft;
         let sets = Sets {
             freq_offset: v[CORE].map(|n| n as i32),
             mem_offset: v[MEMORY].map(|n| n as i32),
@@ -255,7 +278,11 @@ impl Card {
             return Err("The profile changed during save. Reload it and try again.".into());
         }
         file.persist(path).map_err(|e| e.error.to_string())?;
-        Ok(())
+        Ok(if v == self.draft {
+            SaveOutcome::Saved
+        } else {
+            SaveOutcome::KeptExistingValues
+        })
     }
 
     pub fn reset_domains(&self) -> Option<&'static str> {
@@ -403,22 +430,37 @@ impl Submission {
             .find(|c| c.index == self.index)
             .ok_or_else(|| format!("GPU {} is no longer available.", self.index))?;
         let success = output.status.success();
+        let mut pending = HashSet::new();
+        for line in output.stdout.split(|byte| *byte == b'\n') {
+            match serde_json::from_slice::<ClockReport>(line) {
+                Ok(ClockReport::Started(domain)) => {
+                    pending.insert(domain);
+                }
+                Ok(ClockReport::Applied(domain)) => {
+                    pending.remove(&domain);
+                    card.unconfirmed.remove(&domain);
+                    card.current[domain.range()].copy_from_slice(&self.draft[domain.range()]);
+                }
+                Ok(ClockReport::Rejected(domain)) => {
+                    pending.remove(&domain);
+                }
+                Err(_) => (),
+            }
+        }
         if success {
             card.current = self.draft;
-        } else {
-            for line in output.stdout.split(|byte| *byte == b'\n') {
-                let i = match serde_json::from_slice::<ClockDomain>(line) {
-                    Ok(ClockDomain::Core) => GPU_MIN,
-                    Ok(ClockDomain::Memory) => MEM_MIN,
-                    Err(_) => continue,
-                };
-                card.current[i..=i + 1].copy_from_slice(&self.draft[i..=i + 1]);
-            }
         }
         if let Some(readback) = readback {
             for (known, measured) in card.current[..GPU_MIN].iter_mut().zip(readback) {
                 *known = measured.or(*known);
             }
+        }
+        if !pending.is_empty() {
+            for domain in pending {
+                card.unconfirmed.insert(domain);
+                card.current[domain.range()].fill(None);
+            }
+            return Err("Clock change unconfirmed. Check Clock locks before retrying.".into());
         }
         if success {
             if card.draft == self.draft {
@@ -485,6 +527,7 @@ pub fn demo_card(index: u32) -> Card {
         .into(),
         current,
         draft: current,
+        unconfirmed: HashSet::new(),
         ranges: [
             (-500, 500),
             (-2000, 2000),
@@ -556,8 +599,10 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let mut stdout = Vec::new();
         for domain in completed {
-            serde_json::to_writer(&mut stdout, domain).unwrap();
-            stdout.push(b'\n');
+            for report in [ClockReport::Started(*domain), ClockReport::Applied(*domain)] {
+                serde_json::to_writer(&mut stdout, &report).unwrap();
+                stdout.push(b'\n');
+            }
         }
         Output {
             status: std::process::ExitStatus::from_raw(code << 8),
@@ -670,6 +715,80 @@ mod tests {
         card.validate(card.draft).unwrap();
         assert_eq!(parsed(&card).freq_offset, None);
         assert_eq!(parsed(&card).mem_offset, Some(200));
+    }
+
+    #[test]
+    fn interrupted_clock_write_stays_unverified_through_revert_until_cleared() {
+        let mut cards = [demo_card(0)];
+        cards[0].draft[GPU_MIN..].copy_from_slice(&[Some(800), Some(2250), Some(2000), Some(8500)]);
+        let mut output = child_result(1, &[ClockDomain::Core]);
+        serde_json::to_writer(
+            &mut output.stdout,
+            &ClockReport::Started(ClockDomain::Memory),
+        )
+        .unwrap();
+        output.stdout.extend_from_slice(b"\n{\"Applied\":");
+        let error = cards[0]
+            .submission(None)
+            .0
+            .finish(&mut cards, Ok(output), None)
+            .unwrap_err();
+        assert!(error.contains("unconfirmed"));
+        let card = &mut cards[0];
+        assert_eq!(parsed(card).min_mem_clock, Some(2000));
+        card.draft = card.current;
+        assert_eq!(card.current[GPU_MIN..], [Some(800), Some(2250), None, None]);
+        assert_eq!(card.unconfirmed, HashSet::from([ClockDomain::Memory]));
+        card.draft[CORE] = Some(25);
+        card.submission(None)
+            .0
+            .finish(&mut cards, Ok(child_result(0, &[])), None)
+            .unwrap();
+        assert!(cards[0].unconfirmed.contains(&ClockDomain::Memory));
+        cards[0]
+            .submission(Some(ClockDomain::Memory))
+            .0
+            .finish(
+                &mut cards,
+                Ok(child_result(0, &[ClockDomain::Memory])),
+                None,
+            )
+            .unwrap();
+        assert!(cards[0].unconfirmed.is_empty());
+        assert_eq!(cards[0].current[GPU_MIN], Some(800));
+    }
+
+    #[test]
+    fn rejected_reset_keeps_the_known_range_but_interrupted_reset_invalidates_it() {
+        let mut cards = [demo_card(0)];
+        cards[0].current[GPU_MIN..MEM_MIN].copy_from_slice(&[Some(800), Some(2250)]);
+        let mut interrupted = child_result(1, &[]);
+        serde_json::to_writer(
+            &mut interrupted.stdout,
+            &ClockReport::Started(ClockDomain::Core),
+        )
+        .unwrap();
+        let mut rejected = interrupted.clone();
+        rejected.stdout.push(b'\n');
+        serde_json::to_writer(
+            &mut rejected.stdout,
+            &ClockReport::Rejected(ClockDomain::Core),
+        )
+        .unwrap();
+        assert!(cards[0]
+            .submission(None)
+            .0
+            .finish(&mut cards, Ok(rejected), None)
+            .is_err());
+        assert_eq!(cards[0].current[GPU_MIN], Some(800));
+        assert!(cards[0].unconfirmed.is_empty());
+        assert!(cards[0]
+            .submission(None)
+            .0
+            .finish(&mut cards, Ok(interrupted), None)
+            .is_err());
+        assert_eq!(cards[0].current[GPU_MIN..MEM_MIN], [None, None]);
+        assert!(cards[0].unconfirmed.contains(&ClockDomain::Core));
     }
 
     #[test]
@@ -833,6 +952,33 @@ mod tests {
                 reset_mem_clock: true,
                 ..Default::default()
             }
+        );
+    }
+
+    #[test]
+    fn saving_a_fresh_draft_keeps_unavailable_values_and_existing_clock_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("startup.json");
+        let mut startup = demo_card(0);
+        startup.draft[GPU_MIN..].copy_from_slice(&[Some(800), Some(2250), Some(2000), Some(8500)]);
+        startup.draft[TEMP] = Some(75);
+        assert_eq!(startup.save(&path).unwrap(), SaveOutcome::Saved);
+        let mut fresh = demo_card(0);
+        fresh.current[TEMP] = None;
+        fresh.draft[TEMP] = None;
+        fresh.draft[CORE] = Some(110);
+        assert_eq!(fresh.save(&path).unwrap(), SaveOutcome::KeptExistingValues);
+        let mut loaded = demo_card(0);
+        loaded.load(&path).unwrap();
+        startup.draft[CORE] = Some(110);
+        assert_eq!(loaded.draft, startup.draft);
+
+        fresh.draft[GPU_MIN..GPU_MIN + 2].copy_from_slice(&[Some(600), Some(2100)]);
+        fresh.save(&path).unwrap();
+        loaded.load(&path).unwrap();
+        assert_eq!(
+            loaded.draft[GPU_MIN..],
+            [Some(600), Some(2100), Some(2000), Some(8500)]
         );
     }
 

@@ -288,18 +288,18 @@ impl Tuner {
 
     fn use_file(&mut self, save: bool, path: PathBuf) {
         let card = &mut self.cards[self.selected];
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
         let result = if save {
-            card.save(&path)
+            card.save(&path).map(|outcome| match outcome {
+                SaveOutcome::Saved => format!("Saved {name}"),
+                SaveOutcome::KeptExistingValues => {
+                    "Saved. Kept settings missing from the draft.".into()
+                }
+            })
         } else {
-            card.load(&path)
+            card.load(&path).map(|_| format!("Loaded {name}"))
         };
-        let verb = if save { "Saved" } else { "Loaded" };
-        self.report(result.map(|_| {
-            format!(
-                "{verb} {}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            )
-        }));
+        self.report(result);
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -964,6 +964,7 @@ impl Tuner {
         } else {
             ("Memory clock", ClockDomain::Memory)
         };
+        let unconfirmed = card.unconfirmed.contains(&domain);
         div()
             .flex()
             .flex_col()
@@ -1009,7 +1010,9 @@ impl Tuner {
                             .p_1()
                             .focus_visible(|d| d.border_color(rgb(colors.accent)))
                             .child(label(
-                                if enabled {
+                                if unconfirmed {
+                                    "Lock unverified"
+                                } else if enabled {
                                     "Lock range"
                                 } else if card.current[i].is_some() {
                                     "Clear current lock"
@@ -1017,7 +1020,11 @@ impl Tuner {
                                     "No lock requested"
                                 },
                                 13.,
-                                colors.muted,
+                                if unconfirmed {
+                                    colors.error
+                                } else {
+                                    colors.muted
+                                },
                             ))
                             .child(
                                 row()
@@ -1072,7 +1079,10 @@ impl Tuner {
             .filter(|(a, b)| **a != *b)
             .count();
         let changed = count > 0;
-        let status = if self.status.is_empty() {
+        let show_warning = self.status.is_empty() && !card.unconfirmed.is_empty();
+        let status = if show_warning {
+            "Unverified lock. Check Clock locks.".into()
+        } else if self.status.is_empty() {
             match count {
                 0 => "No changes".into(),
                 1 => "1 change".into(),
@@ -1081,7 +1091,7 @@ impl Tuner {
         } else {
             self.status.clone()
         };
-        let error = self.error && !self.status.is_empty();
+        let error = show_warning || (self.error && !self.status.is_empty());
         row()
             .h(px(90.))
             .gap_2()
