@@ -13,13 +13,18 @@ struct Cli {
     #[arg(
         short,
         long,
-        help = "Config file (default /etc/nvidia_oc.json for startup)"
+        help = "Startup profile for checking or applying (default /etc/nvidia_oc.json)"
     )]
     file: Option<std::path::PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    #[command(
+        about = "Check a startup profile without elevation or GPU access",
+        after_help = "To check a different profile, run nvidia_oc --file PATH check."
+    )]
+    Check,
     /// Sets GPU parameters like frequency offset and power limit
     Set(SetArgs),
     /// Gets GPU parameters
@@ -130,19 +135,17 @@ pub fn run() {
                 _ => eprintln!("Failed to get target temperature range (not supported)"),
             }
         }
-        None => {
-            let Ok(config_file) =
-                std::fs::read_to_string(cli.file.unwrap_or_else(|| "/etc/nvidia_oc.json".into()))
-            else {
-                panic!("Configuration file not found and no valid arguments were provided. Run `nvidia_oc --help` for more information.");
-            };
-
-            let config: Config =
-                serde_json::from_str(&config_file).expect("Invalid configuration file");
-            for (index, sets) in &config.sets {
-                if let Err(message) = sets.validate() {
-                    panic!("Invalid configuration for GPU {index}: {message}");
-                }
+        None | Some(Commands::Check) => {
+            let path = cli.file.unwrap_or_else(|| "/etc/nvidia_oc.json".into());
+            let config = read_startup_profile(&path).unwrap_or_else(|message| {
+                eprintln!("Cannot use {}. {message}", path.display());
+                std::process::exit(1);
+            });
+            if matches!(cli.command, Some(Commands::Check)) {
+                println!(
+                    "Startup profile passed offline validation. Hardware limits were not checked."
+                );
+                return;
             }
 
             escalate_permissions().expect("Failed to escalate permissions");
@@ -158,6 +161,26 @@ pub fn run() {
             generate_completion_script(*shell);
         }
     }
+}
+
+fn read_startup_profile(path: &std::path::Path) -> Result<Config, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let config: Config = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    let mut invalid = Vec::new();
+    for (&index, settings) in &config.sets {
+        if let Err(message) = settings.validate() {
+            invalid.push((index, message));
+        }
+    }
+    if invalid.is_empty() {
+        return Ok(config);
+    }
+    invalid.sort_unstable();
+    Err(invalid
+        .into_iter()
+        .map(|(index, message)| format!("GPU {index}: {message}"))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 fn escalate_permissions() -> Result<(), Box<dyn std::error::Error>> {

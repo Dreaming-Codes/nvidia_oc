@@ -55,12 +55,14 @@ The writer requires root and never requests elevation itself. Its `set` command 
 
 PolicyKit is opt-in. To use `./target/debug/nvidia_oc_gui --auth pkexec`, an administrator must also configure `/etc/nvidia_oc-pkexec.json`. Use a regular file owned by root with mode `0600`. The writer rejects symbolic links and files writable by the group or others. It checks the invoking UID supplied by `pkexec` and the complete argument list on every request, even if PolicyKit remembers a previous authorization. Missing or invalid rules deny the request.
 
-This example permits UID 1000 to set a 220 W power limit or clear the core lock on GPU 0. Each array is one complete request, in argument order, without the executable name. A combined operation requires its own entry.
+**Plan recovery before granting a combined operation.** If the power limit succeeds and the writer stops before clearing the core lock, the limit stays applied. The desktop removes the confirmed edit, so the next Apply sends only `clear`. Every retry needs its own authorization under `pkexec`, `sudo` or `doas`. Permission for the original request alone will leave that retry blocked.
+
+The example below lets UID 1000 apply a 220 W limit and clear the core lock on GPU 0 together. The second entry permits the remaining clear independently, even outside recovery. Include it only if the user may clear that lock at any time. Otherwise arrange for an administrator to verify the GPU and finish the reset. Each array is a complete request in argument order, without the executable name.
 
 ```json
 {
   "1000": [
-    ["set", "--index", "0", "--power-limit", "220000"],
+    ["apply-with-reset", "--index", "0", "--power-limit", "220000", "--reset-clock"],
     ["clear", "--index", "0", "--reset-clock"]
   ]
 }
@@ -101,7 +103,21 @@ Power limits, clock locks, and target temperature apply to the whole GPU. Set th
 
 ## Run on Startup
 
-In startup JSON, supply both ends of each clock range or omit both. The maximum must be positive and at least the minimum. The CLI validates all GPU entries before applying any settings.
+### Check existing JSON profiles before upgrading
+
+Older versions silently skipped a clock range missing one endpoint. Now a single invalid entry stops the whole profile before any GPU is changed. That includes power and temperature settings for other GPUs. The example service below uses explicit `set` arguments and does not read a profile.
+
+Before replacing the installed binary, run the new build against each startup profile. The following command checks the default path. Substitute the actual path if your service uses `--file`.
+
+```bash
+./target/debug/nvidia_oc --file /etc/nvidia_oc.json check
+```
+
+The check uses the startup parser without requesting elevation or accessing a GPU. It verifies the file format and setting combinations. It cannot verify device availability, driver support or hardware limits.
+
+For each reported GPU, supply both `minClock` and `maxClock` or remove both. Do the same for `minMemClock` and `maxMemClock`. The maximum must be positive and at least the minimum. Run the check again and confirm that it succeeds before switching the service to the new binary.
+
+### Set up the systemd service
 
 To ensure NVIDIA_OC runs on startup, follow these steps:
 
