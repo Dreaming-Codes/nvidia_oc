@@ -10,6 +10,18 @@ To set the overclock parameters for your NVIDIA GPU, use the following command:
 ./nvidia_oc set --index 0 --power-limit 200000 --freq-offset 160 --mem-offset 850 --min-clock 0 --max-clock 2000
 ```
 
+### P0-only offsets
+
+Use `--p0-only` with `--freq-offset`, `--mem-offset`, or both to change offsets only in P0, the highest performance state.
+
+```bash
+./nvidia_oc set --index 0 --p0-only --freq-offset 100
+```
+
+The GPU can still switch between P-states. Existing offsets in lower states stay unchanged, including any you previously applied globally. If the driver rejects a P0 offset, the command fails without retrying it globally.
+
+Power limits, clock locks, and target temperature apply to the whole GPU. Set them in a separate command. For JSON configuration, add `"p0Only": true` alongside the offsets for the desired GPU.
+
 ## Run on Startup
 
 To ensure NVIDIA_OC runs on startup, follow these steps:
