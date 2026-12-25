@@ -401,12 +401,7 @@ impl Card {
     }
 
     pub fn submission(&self, clear_only: Option<ClockDomain>) -> (Submission, Vec<String>) {
-        let mut args = vec![
-            "set".into(),
-            "--index".into(),
-            self.index.to_string(),
-            "--report-writes".into(),
-        ];
+        let mut args = vec!["set".into(), "--index".into(), self.index.to_string()];
         let mut submission = Submission {
             index: self.index,
             requested: HashSet::new(),
@@ -416,6 +411,7 @@ impl Card {
             },
         };
         if let Some(domain) = clear_only {
+            args[0] = "clear".into();
             submission.requested.insert(Setting::Clock(domain));
             args.push(domain.reset_flag().into());
             return (submission, args);
@@ -434,6 +430,7 @@ impl Card {
                 }
             }
         }
+        let mut resets = 0;
         // NVML requires both endpoints even when only one changed.
         for (i, domain) in [(GPU_MIN, ClockDomain::Core), (MEM_MIN, ClockDomain::Memory)] {
             if !self.clock_changed(domain) {
@@ -449,7 +446,16 @@ impl Card {
                 ]);
             } else {
                 args.push(domain.reset_flag().into());
+                resets += 1;
             }
+        }
+        if resets != 0 {
+            args[0] = if resets == submission.requested.len() {
+                "clear"
+            } else {
+                "apply-with-reset"
+            }
+            .into();
         }
         (submission, args)
     }
@@ -831,7 +837,12 @@ pub fn apply(
     auth: Option<AuthHelper>,
     cancel: ApplyCancel,
 ) -> Result<HelperOutput, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("nvidia_oc_apply");
+    if !exe.is_file() {
+        return Err("Install nvidia_oc_apply beside nvidia_oc_gui to apply changes.".into());
+    }
     let mut command = apply_command(&exe, auth, |name| which::which(name).is_ok())?;
     command.args(args);
     run_helper(command, cancel)
@@ -923,7 +934,10 @@ pub fn demo_sample(card: &Card, tick: u32) -> Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cli, Commands};
+    use crate::{
+        gui::Desktop,
+        writer::{Resets, Writer},
+    };
     use clap::Parser;
     use std::os::unix::process::ExitStatusExt;
 
@@ -972,14 +986,13 @@ mod tests {
 
     #[test]
     fn selected_helper_handles_both_apply_and_clear_even_with_pkexec_installed() {
-        let exe = Path::new("/opt/GPU tools/nvidia_oc");
+        let exe = Path::new("/opt/GPU tools/nvidia_oc_apply");
         let mut card = live_card(0);
         card.edit(POWER, 245000);
         for helper in ["sudo", "doas", "pkexec"] {
-            let cli = Cli::try_parse_from(["nvidia_oc", "gui", "--auth", helper]).unwrap();
-            let Some(Commands::Gui { auth, .. }) = cli.command else {
-                panic!()
-            };
+            let auth = Desktop::try_parse_from(["nvidia_oc_gui", "--auth", helper])
+                .unwrap()
+                .auth;
             for clear in [None, Some(ClockDomain::Core), Some(ClockDomain::Memory)] {
                 let (_, args) = card.submission(clear);
                 let mut cmd = apply_command(exe, auth, |_| true).unwrap();
@@ -990,13 +1003,13 @@ mod tests {
                 assert!(tokens.eq(args.iter().map(std::ffi::OsStr::new)));
             }
         }
-        assert!(Cli::try_parse_from(["nvidia_oc", "gui", "--auth", "other"]).is_err());
-        assert!(Cli::try_parse_from(["nvidia_oc", "gui", "--demo", "--auth", "sudo"]).is_err());
+        assert!(Desktop::try_parse_from(["nvidia_oc_gui", "--auth", "other"]).is_err());
+        assert!(Desktop::try_parse_from(["nvidia_oc_gui", "--demo", "--auth", "sudo"]).is_err());
     }
 
     #[test]
     fn desktop_starts_the_selected_helper_directly_for_cancellation() {
-        let exe = Path::new("/opt/nvidia_oc");
+        let exe = Path::new("/opt/nvidia_oc_apply");
         let helpers = ["pkexec", "sudo", "doas"];
         for (i, helper) in helpers.iter().enumerate() {
             let cmd = apply_command(exe, None, |name| helpers[i..].contains(&name)).unwrap();
@@ -1019,22 +1032,16 @@ mod tests {
     }
 
     fn parsed(card: &Card) -> Sets {
-        parse_submission(card, card.submission(None).1)
+        let (sets, resets) = parse_submission(card, card.submission(None).1);
+        assert_eq!(resets, Resets::default());
+        sets
     }
 
-    fn parse_submission(card: &Card, args: Vec<String>) -> Sets {
-        let args = std::iter::once("nvidia_oc".to_owned()).chain(args);
-        let Some(Commands::Set {
-            index,
-            sets,
-            report_writes,
-        }) = Cli::try_parse_from(args).unwrap().command
-        else {
-            panic!()
-        };
+    fn parse_submission(card: &Card, args: Vec<String>) -> (Sets, Resets) {
+        let args = std::iter::once("nvidia_oc_apply".to_owned()).chain(args);
+        let (index, sets, resets) = Writer::try_parse_from(args).unwrap().request().unwrap();
         assert_eq!(index, card.index);
-        assert!(report_writes);
-        sets
+        (sets, resets)
     }
 
     fn child_result(code: i32, completed: &[ClockDomain]) -> HelperOutput {
@@ -1207,11 +1214,13 @@ mod tests {
             let (submission, args) = card.submission(Some(domain));
             assert_eq!(
                 parse_submission(&card, args),
-                Sets {
-                    reset_clock: domain == ClockDomain::Core,
-                    reset_mem_clock: domain == ClockDomain::Memory,
-                    ..Default::default()
-                }
+                (
+                    Sets::default(),
+                    Resets {
+                        reset_clock: domain == ClockDomain::Core,
+                        reset_mem_clock: domain == ClockDomain::Memory,
+                    }
+                )
             );
             submission
                 .finish(
@@ -1678,16 +1687,19 @@ mod tests {
         card.draft[GPU_MIN..=GPU_MIN + 1].fill(None);
         assert_eq!(card.reset_domains(), Some("core clock lock"));
         assert_eq!(
-            parsed(card),
-            Sets {
-                reset_clock: true,
-                ..Default::default()
-            }
+            parse_submission(card, card.submission(None).1),
+            (
+                Sets::default(),
+                Resets {
+                    reset_clock: true,
+                    ..Default::default()
+                }
+            )
         );
     }
 
     #[test]
-    fn clock_resets_survive_a_later_temperature_failure() {
+    fn mixed_request_retries_only_the_rejected_reset_after_partial_failure() {
         let mut cards = [demo_card(0)];
         cards[0].current[GPU_MIN..].copy_from_slice(&[
             Some(900),
@@ -1696,16 +1708,42 @@ mod tests {
             Some(8500),
         ]);
         cards[0].draft[TEMP] = Some(76);
-        let submission = cards[0].submission(None).0;
-        let result = child_result(1, &[ClockDomain::Core, ClockDomain::Memory]);
+        let (submission, args) = cards[0].submission(None);
+        assert_eq!(args[0], "apply-with-reset");
+        let (sets, resets) = parse_submission(&cards[0], args);
+        assert_eq!(sets.target_temp, Some(76));
+        assert!(resets.reset_clock && resets.reset_mem_clock);
+        let temp = Setting::Scalar(Scalar::TargetTemperature);
+        let core = Setting::Clock(ClockDomain::Core);
+        let memory = Setting::Clock(ClockDomain::Memory);
+        let result = reported_result(
+            1,
+            [
+                WriteReport::Started(temp),
+                WriteReport::Applied(temp),
+                WriteReport::Started(core),
+                WriteReport::Applied(core),
+                WriteReport::Started(memory),
+                WriteReport::Rejected(memory),
+            ],
+        );
         assert!(submission.finish(&mut cards, Ok(result), None).is_err());
-        assert_eq!(cards[0].current, demo_card(0).current);
+        assert_eq!(cards[0].current[TEMP], Some(76));
         assert_eq!(
-            parsed(&cards[0]),
-            Sets {
-                target_temp: Some(76),
-                ..Default::default()
-            }
+            cards[0].current[GPU_MIN..],
+            [None, None, Some(2000), Some(8500)]
+        );
+        let (_, retry) = cards[0].submission(None);
+        assert_eq!(retry[0], "clear");
+        assert_eq!(
+            parse_submission(&cards[0], retry),
+            (
+                Sets::default(),
+                Resets {
+                    reset_clock: false,
+                    reset_mem_clock: true,
+                }
+            )
         );
     }
 
@@ -1961,12 +1999,14 @@ mod tests {
         );
         card.draft[GPU_MIN..].fill(None);
         assert_eq!(
-            parsed(&card),
-            Sets {
-                reset_clock: true,
-                reset_mem_clock: true,
-                ..Default::default()
-            }
+            parse_submission(&card, card.submission(None).1),
+            (
+                Sets::default(),
+                Resets {
+                    reset_clock: true,
+                    reset_mem_clock: true,
+                }
+            )
         );
     }
 

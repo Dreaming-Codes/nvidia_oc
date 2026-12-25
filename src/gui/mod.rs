@@ -5,6 +5,7 @@ mod theme;
 use theme::{Palette, Theme};
 
 use crate::{AuthHelper, ClockDomain};
+use clap::Parser;
 use gpui::{
     div, prelude::*, px, relative, rgb, size, App, Bounds, Context, Div, FocusHandle, FontWeight,
     MouseButton, PathPromptOptions, Pixels, QuitMode, Stateful, TitlebarOptions, Window,
@@ -19,7 +20,30 @@ use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
 const PANEL: u32 = 0x11292f;
 const SUBTLE: u32 = 0xaac2c6;
 const MINT: u32 = 0x66ecd0;
-pub fn run(demo: bool, file: Option<PathBuf>, auth: Option<AuthHelper>) {
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Open the NVIDIA OC desktop GPU tuner",
+    after_help = "Run as a regular user. Authorization defaults to pkexec, then sudo, then doas.
+Use --auth sudo or --auth doas from a terminal. Denied requests are never retried."
+)]
+struct Desktop {
+    #[arg(short, long, help = "Load and save profiles at this path")]
+    file: Option<PathBuf>,
+    #[arg(long, help = "Use simulated GPUs without accessing hardware")]
+    demo: bool,
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with = "demo",
+        help = "Choose the authorization helper for Apply and Clear lock"
+    )]
+    auth: Option<AuthHelper>,
+}
+
+pub fn run() {
+    let Desktop { demo, file, auth } = Desktop::parse();
     let uid = getuid();
     if uid.is_root() || uid != geteuid() || getgid() != getegid() {
         eprintln!("Run the desktop as a regular user. Apply and Clear lock request authorization separately.");

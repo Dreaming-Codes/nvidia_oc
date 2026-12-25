@@ -2,6 +2,7 @@
 name = "nvidia_oc"
 version = "0.1.24"
 edition = "2021"
+default-run = "nvidia_oc"
 license = "MIT"
 description = "A simple command line tool to overclock Nvidia GPUs using the NVML library on Linux. This supports both X11 and Wayland."
 repository = "https://github.com/Dreaming-Codes/nvidia_oc"
@@ -23,3 +24,11 @@ libc = { version = "0.2", optional = true }
 
 [features]
 gui = ["dep:gpui", "dep:gpui_platform", "dep:tempfile", "dep:rustix", "dep:libc"]
+
+[[bin]]
+name = "nvidia_oc_gui"
+required-features = ["gui"]
+
+[[bin]]
+name = "nvidia_oc_apply"
+required-features = ["gui"]

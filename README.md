@@ -11,17 +11,24 @@ NVIDIA_OC tunes NVIDIA GPUs on Linux using NVML. It includes a command-line tool
 Build with stable Rust, pkg-config, the development libraries for Fontconfig, XCB, xkbcommon and xkbcommon-x11, and a Vulkan-capable graphics stack. On NixOS, run `nix-shell` in the repository first.
 
 ```bash
-cargo run --features gui -- gui
+cargo build --features gui
+./target/debug/nvidia_oc_gui
 ```
+
+The build produces the original CLI (`nvidia_oc`), a desktop app (`nvidia_oc_gui`) and a GPU writer (`nvidia_oc_apply`). Keep the desktop app and writer from the same build together in one directory. The desktop looks for the writer beside its own executable.
 
 Run the desktop app as a regular user. Both live and demo modes refuse to start as root or when real and effective user or group IDs differ. Profile and theme files are written as your user. For **Apply changes** and **Clear lock…**, the app looks for `pkexec` (PolicyKit), then `sudo`, then `doas` and starts the first helper it finds.
 
-To choose an approved helper for the session, launch the GUI from a terminal with `--auth sudo`, `--auth doas` or `--auth pkexec`. For example, run `cargo run --features gui -- gui --auth doas` to use `doas` even when `pkexec` is installed. Keep the terminal open for `sudo` or `doas` prompts. If the selected helper is missing or denies a request, the app stops that request without trying another helper.
+To choose an approved helper for the session, launch the GUI from a terminal with `--auth sudo`, `--auth doas` or `--auth pkexec`. For example, run `./target/debug/nvidia_oc_gui --auth doas` to use `doas` even when `pkexec` is installed. Keep the terminal open for `sudo` or `doas` prompts. If the selected helper is missing or denies a request, the app stops that request without trying another helper.
+
+If you manage authorization rules, leave the desktop out of them. Install the writer in an administrator-controlled directory before granting access to it. Review any wildcard rules that could match the new binaries. Scope grants to the writer’s exact path, the intended GPU and the permitted arguments. Existing rules for the exact `nvidia_oc` executable do not cover either new binary.
+
+The writer requires root and never requests elevation itself. Its `set` command accepts settings only. Its `clear` command only removes locks. A draft that does both uses `apply-with-reset`, which applies the settings first and then clears the requested locks. Authorize these operations separately. Clearing a lock affects the GPU even if a different application set it.
 
 To cancel authorization, press Escape in the app or cancel at the prompt. During Apply, Ctrl+C in the terminal interrupts the foreground request and keeps the desktop open. Escape requests an interrupt on systems that support Linux process file descriptors. If the helper cannot be interrupted, cancel at the prompt. The app waits for the result because some changes may already have reached the GPU.
 
 To explore the controls with two simulated GPUs and no hardware access, run
-`cargo run --features gui -- gui --demo`.
+`./target/debug/nvidia_oc_gui --demo`.
 
 Demo mode saves separate JSON profiles under a top-level `demo` key. The file picker suggests `nvidia_oc.demo.json`. Demo mode refuses to load or overwrite a live profile, including one selected with `--file`. The live desktop and startup CLI reject demo profiles. Use a separate path for each mode.
 
@@ -30,7 +37,7 @@ Demo mode saves separate JSON profiles under a top-level `demo` key. The file pi
 - Drag a slider or click its value and type a number. Press Enter to accept, Escape to cancel or use the arrow keys for fine adjustments. Power is shown in watts and stored in milliwatts. The power slider uses the configured limit. If the driver only reports the effective cap at startup, the slider starts disabled and **Save** preserves any existing power limit.
 - **Clock locks** sets a minimum and maximum for the core and memory independently. NVML does not report existing lock ranges. The switches track locks requested in this session. Turning off an applied switch and applying again clears the GPU’s current lock for that clock, even if another app has replaced it. The app asks for confirmation before clearing a hardware lock.
 - **Revert** discards pending edits. **Apply changes** sends settings you enter or load even when they match the displayed values. Editing either clock limit sends both ends of that range. This lets you restore a setting changed by another app.
-- **Save** updates the selected GPU’s profile with the values in the draft. It keeps existing clock ranges and other settings missing from the draft, along with all other GPU entries. Clearing a hardware lock does not delete the saved range. To omit that range, save to a new file or remove both limits from the JSON. **Load** stages the selected GPU’s settings for review. To use one file without a desktop file picker, run `cargo run --features gui -- --file ./profile.json gui`.
+- **Save** updates the selected GPU’s profile with the values in the draft. It keeps existing clock ranges and other settings missing from the draft, along with all other GPU entries. Clearing a hardware lock does not delete the saved range. To omit that range, save to a new file or remove both limits from the JSON. **Load** stages the selected GPU’s settings for review. To use one file without a desktop file picker, run `./target/debug/nvidia_oc_gui --file ./profile.json`.
 
 When an offset, power limit or temperature target is unavailable or outside the supported range, Save skips the unedited value and preserves any existing entry. Load checks every supplied setting, so an existing profile may still need editing before it can be loaded on this GPU.
 
@@ -40,9 +47,9 @@ Save follows symbolic links and preserves the existing file’s owner, group, pe
 
 Driver support varies. A reported range does not guarantee stability. Make small changes and check the result. NVML applies settings in sequence, so a failed operation can leave earlier changes in place. After a partial failure, **Revert** discards pending edits and keeps confirmed changes visible. The app uses the driver’s readback when available and keeps the last confirmed write otherwise.
 
-If the CLI stops during an offset, power or temperature change and the driver cannot read it back, the app marks the value **Unverified**. After **Revert**, **Save** skips that setting while it remains unverified, keeping any existing profile value. Enter or load a value to include it again. For clocks, **Lock unverified** stays visible after **Revert**. Verify the GPU and either apply the desired range again or use **Clear lock…** after reverting the draft.
+If the writer stops during an offset, power or temperature change and the driver cannot read it back, the app marks the value **Unverified**. After **Revert**, **Save** skips that setting while it remains unverified, keeping any existing profile value. Enter or load a value to include it again. For clocks, **Lock unverified** stays visible after **Revert**. Verify the GPU and either apply the desired range again or use **Clear lock…** after reverting the draft.
 
-The app stays open while Apply runs. If a session ends with a lock still active, reopen **Clock locks**, verify the GPU and choose **Clear lock…** beside the affected clock. This leaves pending edits unapplied. From the repository root, run `./target/debug/nvidia_oc set --index 0 --reset-clock` for GPU 0’s core or `./target/debug/nvidia_oc set --index 0 --reset-mem-clock` for its memory. Both interfaces clear the current lock, including one set by another app.
+The app stays open while Apply runs. If a session ends with a lock still active, reopen **Clock locks**, verify the GPU and choose **Clear lock…** beside the affected clock. This leaves pending edits unapplied. For terminal recovery with the desktop build, check the GPU index and run `sudo ./target/debug/nvidia_oc_apply clear --index 0 --reset-clock` for GPU 0’s core or `sudo ./target/debug/nvidia_oc_apply clear --index 0 --reset-mem-clock` for its memory. The writer emits JSON progress reports and clears the lock without a confirmation dialog. The CLI-only build has no reset command.
 
 ## Command-line example
 
@@ -52,10 +59,11 @@ The examples use the default Cargo debug binary from the repository root. The de
 ./target/debug/nvidia_oc set --index 0 --power-limit 200000 --freq-offset 160 --mem-offset 850 --min-clock 0 --max-clock 2000
 ```
 
-The CLI looks for `sudo`, then `doas`, then `pkexec` and uses the first one it finds. If your account uses `doas` and `sudo` is also installed, choose `doas` explicitly. For example, to clear GPU 0’s current core clock lock, run
+The CLI looks for `sudo`, then `doas`, then `pkexec` and uses the first one it finds. If your account uses `doas` and `sudo` is also installed, choose `doas` explicitly. The first example sets a power limit through the CLI. The second requires the desktop build and clears GPU 0’s current core lock.
 
 ```bash
-doas ./target/debug/nvidia_oc set --index 0 --reset-clock
+doas ./target/debug/nvidia_oc set --index 0 --power-limit 200000
+doas ./target/debug/nvidia_oc_apply clear --index 0 --reset-clock
 ```
 
 ### P0-only offsets
