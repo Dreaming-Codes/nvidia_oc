@@ -1,8 +1,11 @@
+#[cfg(feature = "gui")]
+mod gui;
+
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Generator, Shell};
 use nvml_wrapper::{error::NvmlError, Device, Nvml};
 use nvml_wrapper_sys::bindings::{
-    nvmlDevice_t, nvmlReturn_enum_NVML_SUCCESS,
+    nvmlReturn_enum_NVML_SUCCESS,
     nvmlTemperatureThresholds_enum_NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_CURR,
     nvmlTemperatureThresholds_enum_NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_MAX,
     nvmlTemperatureThresholds_enum_NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_MIN, NvmlLib,
@@ -16,12 +19,23 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
     /// Path to the config file
-    #[arg(short, long, default_value = "/etc/nvidia_oc.json")]
-    file: String,
+    #[arg(
+        short,
+        long,
+        help = "Config file (default /etc/nvidia_oc.json for startup)"
+    )]
+    file: Option<std::path::PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Open the desktop GPU tuner
+    #[cfg(feature = "gui")]
+    Gui {
+        /// Use simulated GPUs without accessing hardware
+        #[arg(long)]
+        demo: bool,
+    },
     /// Sets GPU parameters like frequency offset and power limit
     Set {
         /// GPU index
@@ -45,7 +59,7 @@ enum Commands {
     },
 }
 
-#[derive(Args, Debug, Deserialize)]
+#[derive(Args, Debug, Deserialize, serde::Serialize, Default, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[group(required = true, multiple = true)]
 struct Sets {
@@ -75,6 +89,14 @@ struct Sets {
     /// "target temperature" feature.
     #[arg(short, long)]
     target_temp: Option<u32>,
+    /// Release the GPU clock lock
+    #[arg(long, conflicts_with = "min_clock")]
+    #[serde(skip)]
+    reset_clock: bool,
+    /// Release the memory clock lock
+    #[arg(long, conflicts_with = "min_mem_clock")]
+    #[serde(skip)]
+    reset_mem_clock: bool,
 }
 
 impl Sets {
@@ -133,6 +155,16 @@ impl Sets {
                 .expect("Failed to set GPU min and max memory clocks");
         }
 
+        if self.reset_clock {
+            device
+                .reset_gpu_locked_clocks()
+                .expect("Failed to release GPU clocks");
+        }
+        if self.reset_mem_clock {
+            device
+                .reset_mem_locked_clocks()
+                .expect("Failed to release memory clocks");
+        }
         if let Some(target_temp) = self.target_temp {
             if let Err(e) = set_acoustic_temperature(device, target_temp) {
                 let (min, max) = get_acoustic_temperature_range(device);
@@ -158,6 +190,8 @@ fn main() {
     let cli = Cli::parse();
 
     match &cli.command {
+        #[cfg(feature = "gui")]
+        Some(Commands::Gui { demo }) => gui::run(*demo, cli.file),
         Some(Commands::Set { index, sets }) => {
             escalate_permissions().expect("Failed to escalate permissions");
 
@@ -220,7 +254,9 @@ fn main() {
             }
         }
         None => {
-            let Ok(config_file) = std::fs::read_to_string(cli.file) else {
+            let Ok(config_file) =
+                std::fs::read_to_string(cli.file.unwrap_or_else(|| "/etc/nvidia_oc.json".into()))
+            else {
                 panic!("Configuration file not found and no valid arguments were provided. Run `nvidia_oc --help` for more information.");
             };
 
@@ -267,18 +303,10 @@ fn generate_completion_script<G: Generator>(gen: G) {
     generate(gen, &mut cmd, name, &mut io::stdout());
 }
 
-/// Gets the raw NVML device handle from a Device.
-/// This is needed to call low-level NVML functions not exposed by nvml-wrapper.
-fn get_raw_device_handle(device: &Device) -> nvmlDevice_t {
-    // SAFETY: Device stores the raw handle as the first field in its struct.
-    // We access it by transmuting the reference.
-    unsafe { std::ptr::read(device as *const Device as *const nvmlDevice_t) }
-}
-
 /// Sets the acoustic (target) temperature threshold.
 /// The GPU will automatically adjust fan curves to maintain this temperature.
 fn set_acoustic_temperature(device: &Device, temp_celsius: u32) -> Result<(), String> {
-    let handle = get_raw_device_handle(device);
+    let handle = unsafe { device.handle() };
     let mut temp = temp_celsius as i32;
 
     // Load the NVML library
@@ -288,8 +316,12 @@ fn set_acoustic_temperature(device: &Device, temp_celsius: u32) -> Result<(), St
             .map_err(|e| format!("Failed to load NVML library: {:?}", e))?
     };
 
+    let set = nvml_lib
+        .nvmlDeviceSetTemperatureThreshold
+        .as_ref()
+        .map_err(|e| e.to_string())?;
     let result = unsafe {
-        nvml_lib.nvmlDeviceSetTemperatureThreshold(
+        set(
             handle,
             nvmlTemperatureThresholds_enum_NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_CURR,
             &mut temp,
@@ -305,7 +337,7 @@ fn set_acoustic_temperature(device: &Device, temp_celsius: u32) -> Result<(), St
 
 /// Gets the current acoustic (target) temperature threshold.
 fn get_acoustic_temperature(device: &Device) -> Option<u32> {
-    let handle = get_raw_device_handle(device);
+    let handle = unsafe { device.handle() };
     let mut temp: u32 = 0;
 
     let nvml_lib = unsafe {
@@ -314,8 +346,9 @@ fn get_acoustic_temperature(device: &Device) -> Option<u32> {
             .ok()?
     };
 
+    let get = nvml_lib.nvmlDeviceGetTemperatureThreshold.as_ref().ok()?;
     let result = unsafe {
-        nvml_lib.nvmlDeviceGetTemperatureThreshold(
+        get(
             handle,
             nvmlTemperatureThresholds_enum_NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_CURR,
             &mut temp,
@@ -331,7 +364,7 @@ fn get_acoustic_temperature(device: &Device) -> Option<u32> {
 
 /// Gets the min and max acoustic temperature range.
 fn get_acoustic_temperature_range(device: &Device) -> (Option<u32>, Option<u32>) {
-    let handle = get_raw_device_handle(device);
+    let handle = unsafe { device.handle() };
     let mut min_temp: u32 = 0;
     let mut max_temp: u32 = 0;
 
@@ -342,8 +375,11 @@ fn get_acoustic_temperature_range(device: &Device) -> (Option<u32>, Option<u32>)
         Err(_) => return (None, None),
     };
 
+    let Ok(get) = nvml_lib.nvmlDeviceGetTemperatureThreshold.as_ref() else {
+        return (None, None);
+    };
     let min_result = unsafe {
-        nvml_lib.nvmlDeviceGetTemperatureThreshold(
+        get(
             handle,
             nvmlTemperatureThresholds_enum_NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_MIN,
             &mut min_temp,
@@ -351,7 +387,7 @@ fn get_acoustic_temperature_range(device: &Device) -> (Option<u32>, Option<u32>)
     };
 
     let max_result = unsafe {
-        nvml_lib.nvmlDeviceGetTemperatureThreshold(
+        get(
             handle,
             nvmlTemperatureThresholds_enum_NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_MAX,
             &mut max_temp,

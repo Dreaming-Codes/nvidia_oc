@@ -1,8 +1,28 @@
 # NVIDIA_OC
 
-NVIDIA_OC is a simple Rust CLI tool designed to overclock NVIDIA GPUs on Linux. This tool was developed to support both X11 and Wayland environments, addressing a gap in existing overclocking tools that only support X11.
+NVIDIA_OC tunes NVIDIA GPUs on Linux using NVML. It includes a command-line tool and an optional GPUI desktop app for X11 and Wayland.
 
-## Example Usage
+## Desktop app
+
+Build with stable Rust, pkg-config, the development libraries for XCB, xkbcommon and xkbcommon-x11, and a Vulkan-capable graphics stack. On NixOS, run `nix-shell` in the repository first.
+
+```bash
+cargo run --features gui -- gui
+```
+
+To explore the controls with two simulated GPUs and no hardware access, run
+`cargo run --features gui -- gui --demo`.
+
+- Use the moon or sun in the toolbar to switch themes. The app starts with your desktop appearance and saves your choice separately from GPU profiles in `$XDG_CONFIG_HOME/nvidia_oc/theme` (by default `~/.config/nvidia_oc/theme`).
+- Select a GPU to see its temperature, clocks, power draw and load. Each GPU keeps its own draft.
+- Drag a slider or click its value and type a number. Press Enter to accept, Escape to cancel or use the arrow keys for fine adjustments. Power is shown in watts and stored in milliwatts.
+- **Clock locks** sets a minimum and maximum for the core and memory independently. NVML does not report existing lock ranges. The switches track locks requested in this session. Turn off an applied switch and apply again to release that lock.
+- **Revert** discards pending edits. **Apply changes** runs the CLI for the selected GPU and requests authorization through PolicyKit when available. Start the app from a terminal if you use sudo or doas instead. Keep the desktop app unprivileged.
+- **Save** writes the draft to a JSON profile and preserves other GPU entries. **Load** stages the selected GPU's settings for review. To use one file without a desktop file picker, run `cargo run --features gui -- --file ./profile.json gui`.
+
+Driver support varies. A reported range does not guarantee stability. Make small changes and check the result. NVML applies settings in sequence, so a failed operation can leave earlier changes in place.
+
+## Command-line example
 
 To set the overclock parameters for your NVIDIA GPU, use the following command:
 
