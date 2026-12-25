@@ -163,9 +163,22 @@ impl Card {
     }
 
     pub fn validate(&self, draft: Values) -> Result<(), String> {
+        self.validate_clocks(draft)?;
+        for (i, value) in draft.into_iter().take(GPU_MIN).enumerate() {
+            if let Some(n) = value {
+                self.validate_value(i, n)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_clocks(&self, draft: Values) -> Result<(), String> {
         for i in [GPU_MIN, MEM_MIN] {
             match (draft[i], draft[i + 1]) {
-                (Some(a), Some(b)) if a <= b && b > 0 => (),
+                (Some(a), Some(b)) if a <= b && b > 0 => {
+                    self.validate_value(i, a)?;
+                    self.validate_value(i + 1, b)?;
+                }
                 (None, None) => (),
                 _ => {
                     return Err(format!(
@@ -175,24 +188,24 @@ impl Card {
                 }
             }
         }
-        for (i, value) in draft.into_iter().enumerate() {
-            if let Some(n) = value {
-                if Some(n) == self.current[i] {
-                    continue;
-                }
-                let (lo, hi) = self.ranges[i];
-                if (i < GPU_MIN && self.current[i].is_none()) || lo >= hi {
-                    return Err(format!("{} is unavailable on this GPU.", LABELS[i]));
-                }
-                if !(lo..=hi).contains(&n) {
-                    return Err(format!(
-                        "{} must be between {} and {}.",
-                        LABELS[i],
-                        display(i, lo),
-                        display(i, hi)
-                    ));
-                }
-            }
+        Ok(())
+    }
+
+    fn validate_value(&self, i: usize, n: i64) -> Result<(), String> {
+        if Some(n) == self.current[i] {
+            return Ok(());
+        }
+        let (lo, hi) = self.ranges[i];
+        if (i < GPU_MIN && self.current[i].is_none()) || lo >= hi {
+            return Err(format!("{} is unavailable on this GPU.", LABELS[i]));
+        }
+        if !(lo..=hi).contains(&n) {
+            return Err(format!(
+                "{} must be between {} and {}.",
+                LABELS[i],
+                display(i, lo),
+                display(i, hi)
+            ));
         }
         Ok(())
     }
@@ -215,11 +228,7 @@ impl Card {
             .ok_or_else(|| format!("No settings for GPU {} in this file.", self.index))?;
         let mut next = self.current;
         let imported = values(settings);
-        for i in [GPU_MIN, MEM_MIN] {
-            if imported[i].is_some() != imported[i + 1].is_some() {
-                return Err("The profile needs both minimum and maximum clock limits.".into());
-            }
-        }
+        self.validate_clocks(imported)?;
         for (i, value) in imported.into_iter().enumerate() {
             if value.is_some() {
                 next[i] = value;
@@ -248,6 +257,7 @@ impl Card {
                     for (field, saved) in v.iter_mut().zip(values(existing)) {
                         *field = field.or(saved);
                     }
+                    self.validate_clocks(v)?;
                 }
                 serde_json::from_slice(data).map_err(|e| e.to_string())?
             }
@@ -348,42 +358,52 @@ fn profile_destination(path: &Path) -> Result<PathBuf, String> {
 
 const ACCESS_ACL: &str = "system.posix_acl_access";
 
+fn read_attribute(file: &fs::File, name: &str) -> io::Result<Option<Vec<u8>>> {
+    use rustix::io::Errno;
+    let mut bytes = vec![0; 65536];
+    match rustix::fs::fgetxattr(file, name, &mut bytes[..]) {
+        Ok(len) => {
+            bytes.truncate(len);
+            Ok(Some(bytes))
+        }
+        Err(Errno::NODATA | Errno::OPNOTSUPP) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct ProfileAccess {
     uid: u32,
     gid: u32,
     mode: u32,
     acl: Option<Vec<u8>>,
+    selinux: Option<Vec<u8>>,
 }
 
 impl ProfileAccess {
     fn read(file: &fs::File) -> io::Result<Self> {
-        use rustix::io::Errno;
         let metadata = file.metadata()?;
         if metadata.nlink() > 1 {
             return Err(io::Error::other(
                 "Profile has multiple hard links. Save to a separate file.",
             ));
         }
-        let mut bytes = vec![0; 65536];
-        let acl = match rustix::fs::fgetxattr(file, ACCESS_ACL, &mut bytes[..]) {
-            Ok(len) => {
-                bytes.truncate(len);
-                Some(bytes)
-            }
-            Err(Errno::NODATA | Errno::OPNOTSUPP) => None,
-            Err(e) => return Err(e.into()),
-        };
         Ok(Self {
             uid: metadata.uid(),
             gid: metadata.gid(),
             mode: metadata.mode() & 0o7777,
-            acl,
+            acl: read_attribute(file, ACCESS_ACL)?,
+            selinux: read_attribute(file, "security.selinux")?,
         })
     }
 
     fn apply(&self, file: &fs::File) -> io::Result<()> {
         let initial = Self::read(file)?;
+        if self.selinux != initial.selinux {
+            return Err(io::Error::other(
+                "SELinux label would change. Save to a separate file.",
+            ));
+        }
         if self.uid != initial.uid || self.gid != initial.gid {
             fchown(file, Some(self.uid), Some(self.gid))?;
         }
@@ -860,6 +880,21 @@ mod tests {
     }
 
     #[test]
+    fn replacement_with_a_different_selinux_label_is_rejected() {
+        let file = tempfile::tempfile().unwrap();
+        let mut required = ProfileAccess::read(&file).unwrap();
+        required.selinux = Some(b"system_u:object_r:gpu_profile_t:s0\0".to_vec());
+        required.mode = 0o640;
+        let before = file.metadata().unwrap().mode();
+        assert!(required
+            .apply(&file)
+            .unwrap_err()
+            .to_string()
+            .contains("SELinux"));
+        assert_eq!(file.metadata().unwrap().mode(), before);
+    }
+
+    #[test]
     fn replacing_a_shared_profile_preserves_access() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
@@ -953,6 +988,31 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn invalid_retained_clock_ranges_leave_the_original_profile_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("startup.json");
+        let mut card = demo_card(0);
+        card.draft[CORE] = Some(50);
+        for entry in [
+            r#"{"minClock":800}"#,
+            r#"{"maxMemClock":8500}"#,
+            r#"{"minClock":1800,"maxClock":900}"#,
+            r#"{"minMemClock":0,"maxMemClock":0}"#,
+            r#"{"minClock":0,"maxClock":9999}"#,
+        ] {
+            let original = format!(r#"{{"sets":{{"0":{entry}}}}}"#);
+            fs::write(&path, &original).unwrap();
+            assert!(card.save(&path).is_err(), "{entry}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        card.draft[GPU_MIN..MEM_MIN].copy_from_slice(&[Some(800), Some(2200)]);
+        card.save(&path).unwrap();
+        let mut loaded = demo_card(0);
+        loaded.load(&path).unwrap();
+        assert_eq!(loaded.draft, card.draft);
     }
 
     #[test]
