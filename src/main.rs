@@ -10,6 +10,8 @@ use nvml_wrapper_sys::bindings::{
 use serde::Deserialize;
 use std::{collections::HashMap, io};
 
+mod p0;
+
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Cli {
@@ -46,7 +48,7 @@ enum Commands {
 }
 
 #[derive(Args, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[group(required = true, multiple = true)]
 struct Sets {
     /// GPU frequency offset
@@ -55,6 +57,11 @@ struct Sets {
     /// GPU memory frequency offset
     #[arg(long, allow_hyphen_values = true)]
     mem_offset: Option<i32>,
+    /// Request core and memory offsets only in P-state 0 and verify driver readback.
+    /// Cannot be combined with GPU-wide settings.
+    #[arg(long)]
+    #[serde(default)]
+    p0_only: bool,
     /// GPU power limit in milliwatts
     #[arg(short, long)]
     power_limit: Option<u32>,
@@ -78,7 +85,35 @@ struct Sets {
 }
 
 impl Sets {
+    fn validate(&self) -> Result<(), &'static str> {
+        if !self.p0_only {
+            return Ok(());
+        }
+        if self.power_limit.is_some()
+            || self.min_clock.is_some()
+            || self.max_clock.is_some()
+            || self.min_mem_clock.is_some()
+            || self.max_mem_clock.is_some()
+            || self.target_temp.is_some()
+        {
+            return Err(
+                "Power limits, clock locks and target temperature apply to all P-states. \
+                 Set them separately from P0 offsets.",
+            );
+        }
+        if self.freq_offset.is_none() && self.mem_offset.is_none() {
+            return Err("Specify a core or memory offset.");
+        }
+        Ok(())
+    }
+
     fn apply(&self, device: &mut Device) {
+        if self.p0_only {
+            p0::apply(device, self.freq_offset, self.mem_offset)
+                .unwrap_or_else(|error| panic!("Failed to apply P0 offsets: {error}"));
+            return;
+        }
+
         if let Some(freq_offset) = self.freq_offset {
             device
                 .set_gpc_clock_vf_offset(freq_offset)
@@ -150,6 +185,7 @@ impl Sets {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Config {
     sets: HashMap<u32, Sets>,
 }
@@ -159,6 +195,13 @@ fn main() {
 
     match &cli.command {
         Some(Commands::Set { index, sets }) => {
+            if let Err(message) = sets.validate() {
+                clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    format!("--p0-only: {message}\n"),
+                )
+                .exit();
+            }
             escalate_permissions().expect("Failed to escalate permissions");
 
             sudo2::escalate_if_needed()
@@ -224,11 +267,15 @@ fn main() {
                 panic!("Configuration file not found and no valid arguments were provided. Run `nvidia_oc --help` for more information.");
             };
 
-            escalate_permissions().expect("Failed to escalate permissions");
-
             let config: Config =
                 serde_json::from_str(&config_file).expect("Invalid configuration file");
+            for (index, sets) in &config.sets {
+                if let Err(message) = sets.validate() {
+                    panic!("Invalid configuration for GPU {index}: {message}");
+                }
+            }
 
+            escalate_permissions().expect("Failed to escalate permissions");
             let nvml = Nvml::init().expect("Failed to initialize NVML");
 
             for (index, sets) in config.sets {
@@ -371,4 +418,67 @@ fn get_acoustic_temperature_range(device: &Device) -> (Option<u32>, Option<u32>)
     };
 
     (min, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_sets(args: &[&str]) -> Sets {
+        let cli =
+            Cli::try_parse_from(["nvidia_oc", "set", "--index", "0"].iter().chain(args)).unwrap();
+        let Some(Commands::Set { sets, .. }) = cli.command else {
+            unreachable!()
+        };
+        sets
+    }
+
+    #[test]
+    fn p0_only_accepts_either_or_both_offsets() {
+        for args in [
+            &["--p0-only", "--freq-offset", "-100"][..],
+            &["--p0-only", "--mem-offset", "0"],
+            &["--p0-only", "--freq-offset", "120", "--mem-offset", "-50"],
+        ] {
+            let sets = parse_sets(args);
+            assert!(sets.p0_only);
+            assert!(sets.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn p0_only_rejects_missing_offsets_and_gpu_wide_settings() {
+        assert!(parse_sets(&["--p0-only"]).validate().is_err());
+        for args in [
+            &["--power-limit", "200000"][..],
+            &["--min-clock", "0", "--max-clock", "2000"],
+            &["--min-mem-clock", "0", "--max-mem-clock", "5000"],
+            &["--target-temp", "75"],
+        ] {
+            let sets = parse_sets(&[&["--p0-only", "--freq-offset", "100"], args].concat());
+            assert!(sets.validate().is_err());
+            assert!(parse_sets(args).validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn misspelled_p0_flag_cannot_apply_global_offsets() {
+        for key in ["p0_only", "p0only"] {
+            let config = serde_json::json!({"sets": {"0": {"freqOffset": 100, key: true}}});
+            assert!(serde_json::from_value::<Config>(config).is_err());
+        }
+        let misplaced = r#"{"p0Only":true,"sets":{"0":{"freqOffset":100}}}"#;
+        assert!(serde_json::from_str::<Config>(misplaced).is_err());
+    }
+
+    #[test]
+    fn p0_only_is_opt_in_per_gpu() {
+        assert!(!parse_sets(&["--freq-offset", "100"]).p0_only);
+        let config: Config = serde_json::from_str(
+            r#"{"sets":{"0":{"freqOffset":100},"1":{"p0Only":true,"memOffset":-50}}}"#,
+        )
+        .unwrap();
+        assert!(!config.sets[&0].p0_only);
+        assert!(config.sets[&1].p0_only);
+    }
 }
