@@ -120,7 +120,9 @@ Power limits, clock locks, and target temperature apply to the whole GPU. Set th
 
 ### Check existing JSON profiles before upgrading
 
-Older versions silently skipped a clock range missing one endpoint. Now a single invalid entry stops the whole profile before any GPU is changed. That includes power and temperature settings for other GPUs. The example service below uses explicit `set` arguments and does not read a profile.
+When applying a startup JSON profile, the CLI skips any core or memory clock range missing one endpoint and warns you which GPU and range it skipped. It still applies the other settings on that GPU and on other GPUs, as older versions did. If skipping incomplete ranges leaves nothing to apply, the command fails before requesting elevation or accessing a GPU.
+
+The offline `check` command flags incomplete ranges as errors so you can find and repair them. Both commands reject reversed ranges, zero maximums and clock settings combined with P0-only offsets before any writes. The example service below uses explicit `set` arguments and does not read a profile.
 
 Before replacing the installed binary, run the new build against each startup profile. Do this even if desktop Save succeeded, since Save can leave incomplete clock pairs on other GPUs untouched. The following command checks the default path. Substitute the actual path if your service uses `--file`.
 

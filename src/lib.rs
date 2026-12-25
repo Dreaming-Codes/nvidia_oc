@@ -347,7 +347,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_checks_both_clock_pairs_before_applying_any_settings() {
+    fn settings_validation_requires_complete_and_ordered_clock_pairs() {
         for (min, max) in [("minClock", "maxClock"), ("minMemClock", "maxMemClock")] {
             for entry in [
                 serde_json::json!({min: 800}),

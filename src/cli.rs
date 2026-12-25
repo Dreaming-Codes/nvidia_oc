@@ -145,10 +145,12 @@ fn execute(cli: Cli, elevate: impl FnOnce(), init_nvml: impl FnOnce() -> Nvml) {
             let path = cli.file.unwrap_or_else(|| "/etc/nvidia_oc.json".into());
             let check = matches!(cli.command, Some(Commands::Check));
             let must_reopen = !check && !sudo2::running_as_root();
-            let config = read_startup_profile(&path, must_reopen).unwrap_or_else(|message| {
-                eprintln!("Cannot use {}. {message}", path.display());
-                std::process::exit(1);
-            });
+            let (config, warnings) = read_startup_profile(&path, must_reopen)
+                .and_then(|config| prepare_startup_profile(config, check))
+                .unwrap_or_else(|message| {
+                    eprintln!("Cannot use {}. {message}", path.display());
+                    std::process::exit(1);
+                });
             if check {
                 println!(
                     "Startup profile passed offline validation. Hardware limits were not checked."
@@ -157,13 +159,20 @@ fn execute(cli: Cli, elevate: impl FnOnce(), init_nvml: impl FnOnce() -> Nvml) {
             }
 
             elevate();
+            for warning in &warnings {
+                eprintln!("{warning}");
+            }
             let nvml = init_nvml();
 
             for (index, sets) in config.sets {
                 let mut device = nvml.device_by_index(index).expect("Failed to get GPU");
                 sets.apply(&mut device, |_| {});
             }
-            println!("Successfully set GPU parameters.");
+            if warnings.is_empty() {
+                println!("Successfully set GPU parameters.");
+            } else {
+                println!("Applied GPU settings except for incomplete clock ranges.");
+            }
         }
         Some(Commands::Completion { shell }) => {
             generate_completion_script(*shell);
@@ -176,8 +185,48 @@ fn read_startup_profile(path: &std::path::Path, must_reopen: bool) -> Result<Con
         return Err("Applying with elevation requires a regular profile file. Save the input to disk first.".into());
     }
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let config: Config =
-        serde_json::from_reader(io::BufReader::new(file)).map_err(|e| e.to_string())?;
+    serde_json::from_reader(io::BufReader::new(file)).map_err(|e| e.to_string())
+}
+
+fn skip_incomplete_ranges(config: &mut Config) -> Vec<String> {
+    let mut warnings = Vec::new();
+    config.sets.retain(|index, settings| {
+        if settings.p0_only {
+            return true;
+        }
+        for (domain, min, max) in [
+            ("core", &mut settings.min_clock, &mut settings.max_clock),
+            ("memory", &mut settings.min_mem_clock, &mut settings.max_mem_clock),
+        ] {
+            if min.is_some() != max.is_some() {
+                warnings.push(format!(
+                    "GPU {index}: skipping incomplete {domain} clock range. Set both limits or remove both."
+                ));
+                *min = None;
+                *max = None;
+            }
+        }
+        *settings != Sets::default()
+    });
+    warnings.sort_unstable();
+    warnings
+}
+
+fn prepare_startup_profile(
+    mut config: Config,
+    check: bool,
+) -> Result<(Config, Vec<String>), String> {
+    let warnings = if check {
+        Vec::new()
+    } else {
+        skip_incomplete_ranges(&mut config)
+    };
+    if !warnings.is_empty() && config.sets.is_empty() {
+        return Err(format!(
+            "{}\nNo settings remain after skipping incomplete clock ranges.",
+            warnings.join("\n")
+        ));
+    }
     let mut invalid = Vec::new();
     for (&index, settings) in &config.sets {
         if let Err(message) = settings.validate() {
@@ -185,7 +234,7 @@ fn read_startup_profile(path: &std::path::Path, must_reopen: bool) -> Result<Con
         }
     }
     if invalid.is_empty() {
-        return Ok(config);
+        return Ok((config, warnings));
     }
     invalid.sort_unstable();
     Err(invalid
@@ -241,6 +290,46 @@ mod tests {
             || panic!("requested elevation"),
             || panic!("initialized NVML"),
         );
+    }
+
+    #[test]
+    fn startup_skips_only_incomplete_ranges_and_warns_for_each_gpu_and_domain() {
+        let json = r#"{"sets":{
+            "0":{"minClock":800,"powerLimit":220000,"minMemClock":500,"maxMemClock":5000},
+            "1":{"maxMemClock":5000,"targetTemp":75},
+            "2":{"maxClock":1500,"minMemClock":800},
+            "3":{"freqOffset":25}
+        }}"#;
+        let (config, warnings) =
+            prepare_startup_profile(serde_json::from_str(json).unwrap(), false).unwrap();
+        let expected: Config = serde_json::from_str(
+            r#"{"sets":{
+            "0":{"powerLimit":220000,"minMemClock":500,"maxMemClock":5000},
+            "1":{"targetTemp":75},
+            "3":{"freqOffset":25}
+        }}"#,
+        )
+        .unwrap();
+        assert_eq!(config.sets, expected.sets);
+        assert_eq!(warnings.len(), 4);
+        for (index, domain) in [(0, "core"), (1, "memory"), (2, "core"), (2, "memory")] {
+            assert!(warnings
+                .iter()
+                .any(|w| w.contains(&format!("GPU {index}: skipping incomplete {domain}"))));
+        }
+        assert!(prepare_startup_profile(serde_json::from_str(json).unwrap(), true).is_err());
+    }
+
+    #[test]
+    fn startup_rejects_empty_recovery_invalid_pairs_and_p0_conflicts() {
+        for json in [
+            r#"{"sets":{"0":{"minClock":800}}}"#,
+            r#"{"sets":{"0":{"minClock":800,"minMemClock":900,"maxMemClock":400}}}"#,
+            r#"{"sets":{"0":{"minClock":0,"maxClock":0},"1":{"powerLimit":220000}}}"#,
+            r#"{"sets":{"0":{"p0Only":true,"freqOffset":100,"minClock":800}}}"#,
+        ] {
+            assert!(prepare_startup_profile(serde_json::from_str(json).unwrap(), false).is_err());
+        }
     }
 
     #[test]
