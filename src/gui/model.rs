@@ -6,7 +6,7 @@ use nvml_wrapper::{
     enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor},
     Device, Nvml,
 };
-use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+use rustix::process::{kill_process, pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 use std::{
     collections::HashSet,
     fs,
@@ -16,8 +16,11 @@ use std::{
         unix::fs::{fchown, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Output, Stdio},
-    sync::{Arc, OnceLock},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 pub const CORE: usize = Scalar::CoreOffset as usize;
@@ -406,21 +409,30 @@ impl Card {
             self.index.to_string(),
             "--report-writes".into(),
         ];
-        let submission = Submission {
+        let mut submission = Submission {
             index: self.index,
+            requested: HashSet::new(),
             change: match clear_only {
                 Some(domain) => Change::Clear(domain),
                 None => Change::Apply(self.draft),
             },
         };
         if let Some(domain) = clear_only {
+            submission.requested.insert(Setting::Clock(domain));
             args.push(domain.reset_flag().into());
             return (submission, args);
         }
-        for (i, flag) in FLAGS.iter().take(GPU_MIN).enumerate() {
+        for field in [
+            Scalar::CoreOffset,
+            Scalar::MemoryOffset,
+            Scalar::PowerLimit,
+            Scalar::TargetTemperature,
+        ] {
+            let i = field as usize;
             if self.changed(i) {
                 if let Some(value) = self.draft[i] {
-                    args.extend([flag.to_string(), value.to_string()]);
+                    submission.requested.insert(Setting::Scalar(field));
+                    args.extend([FLAGS[i].to_string(), value.to_string()]);
                 }
             }
         }
@@ -429,6 +441,7 @@ impl Card {
             if !self.clock_changed(domain) {
                 continue;
             }
+            submission.requested.insert(Setting::Clock(domain));
             if let (Some(a), Some(b)) = (self.draft[i], self.draft[i + 1]) {
                 args.extend([
                     FLAGS[i].into(),
@@ -536,13 +549,21 @@ enum Change {
 pub struct Submission {
     pub index: u32,
     change: Change,
+    requested: HashSet<Setting>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HelperOutput {
+    status: Result<ExitStatus, String>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
 impl Submission {
     pub fn finish(
         self,
         cards: &mut [Card],
-        result: Result<Output, String>,
+        result: Result<HelperOutput, String>,
         readback: Option<Values>,
     ) -> Result<String, String> {
         let output = result?;
@@ -550,8 +571,12 @@ impl Submission {
             .iter_mut()
             .find(|c| c.index == self.index)
             .ok_or_else(|| format!("GPU {} is no longer available.", self.index))?;
-        let success = output.status.success();
-        let mut pending = HashSet::new();
+        let success = output.status.as_ref().is_ok_and(ExitStatus::success);
+        let mut pending = if output.status.is_err() {
+            self.requested
+        } else {
+            HashSet::new()
+        };
         let mut cleared = false;
         for line in output.stdout.split(|byte| *byte == b'\n') {
             match serde_json::from_slice::<WriteReport>(line) {
@@ -613,16 +638,21 @@ impl Submission {
                 card.revert();
             }
         }
-        if !pending.is_empty() {
-            for setting in pending {
-                match setting {
-                    Setting::Clock(domain) => {
-                        card.unconfirmed.insert(domain);
-                        card.current[domain.range()].fill(None);
+        let unconfirmed = !pending.is_empty();
+        for setting in pending {
+            match setting {
+                Setting::Clock(domain) => {
+                    if !card.clock_changed(domain) {
+                        card.draft[domain.range()].fill(None);
                     }
-                    Setting::Scalar(field) => card.unverified[field as usize] = true,
+                    card.unconfirmed.insert(domain);
+                    card.current[domain.range()].fill(None);
                 }
+                Setting::Scalar(field) => card.unverified[field as usize] = true,
             }
+        }
+        output.status?;
+        if unconfirmed {
             return Err("GPU change unconfirmed. Check unverified settings.".into());
         }
         if success {
@@ -664,13 +694,17 @@ fn apply_command(
     Ok(command)
 }
 
-struct TerminalInterruptGuard(libc::sigaction);
+pub(super) struct TerminalInterruptGuard(libc::sigaction);
+static TERMINAL_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 impl TerminalInterruptGuard {
-    fn install() -> io::Result<Self> {
-        extern "C" fn keep_desktop_open(_: libc::c_int) {}
+    pub(super) fn install() -> io::Result<Self> {
+        extern "C" fn interrupt_apply(_: libc::c_int) {
+            TERMINAL_INTERRUPTED.store(true, Ordering::SeqCst);
+        }
+        TERMINAL_INTERRUPTED.store(false, Ordering::SeqCst);
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = keep_desktop_open as *const () as libc::sighandler_t;
+        action.sa_sigaction = interrupt_apply as *const () as libc::sighandler_t;
         action.sa_flags = libc::SA_RESTART;
         let mut previous = std::mem::MaybeUninit::uninit();
         if unsafe { libc::sigaction(libc::SIGINT, &action, previous.as_mut_ptr()) } == -1 {
@@ -687,54 +721,90 @@ impl Drop for TerminalInterruptGuard {
 }
 
 #[derive(Clone, Default)]
-pub struct ApplyCancel(Arc<OnceLock<OwnedFd>>);
+pub struct ApplyCancel(Arc<Mutex<CancelState>>);
+
+#[derive(Default)]
+enum CancelState {
+    #[default]
+    Starting,
+    Requested,
+    Running(Option<OwnedFd>),
+}
 
 impl ApplyCancel {
     pub fn interrupt(&self) -> Result<String, String> {
-        let unavailable = || "Cancel at the authorization prompt.".to_string();
-        let fd = self.0.get().ok_or_else(unavailable)?;
-        pidfd_send_signal(fd, Signal::INT).map_err(|_| unavailable())?;
+        let mut state = self.0.lock().unwrap();
+        match &*state {
+            CancelState::Starting | CancelState::Requested => *state = CancelState::Requested,
+            CancelState::Running(Some(fd)) => pidfd_send_signal(fd, Signal::INT)
+                .map_err(|_| "Cancel at the authorization prompt.")?,
+            CancelState::Running(None) => return Err("Cancel at the authorization prompt.".into()),
+        }
         Ok("Cancel requested. Waiting for the result…".into())
+    }
+
+    fn requested(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), CancelState::Requested)
+            || TERMINAL_INTERRUPTED.load(Ordering::SeqCst)
+    }
+
+    fn attach(&self, child: &Child) {
+        let pid = Pid::from_child(child);
+        let fd = pidfd_open(pid, PidfdFlags::empty()).ok();
+        let mut state = self.0.lock().unwrap();
+        if matches!(*state, CancelState::Requested) || TERMINAL_INTERRUPTED.load(Ordering::SeqCst) {
+            let _ = kill_process(pid, Signal::INT);
+        }
+        *state = CancelState::Running(fd);
     }
 }
 
-fn run_helper(mut command: Command, cancel: ApplyCancel) -> Result<Output, String> {
+fn run_helper(mut command: Command, cancel: ApplyCancel) -> Result<HelperOutput, String> {
     let program = command.get_program().to_string_lossy().into_owned();
-    let _guard = TerminalInterruptGuard::install()
-        .map_err(|e| format!("Could not prepare terminal cancellation. {e}"))?;
+    if cancel.requested() {
+        return Err("Authorization cancelled.".into());
+    }
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Could not start {program}. {e}"))?;
-    if let Ok(fd) = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()) {
-        let _ = cancel.0.set(fd);
-    }
-    let stdout = child.stdout.take().unwrap();
+    cancel.attach(&child);
+    let mut stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let errors = std::thread::Builder::new().spawn(move || read_pipe(stderr));
-    let reports = read_pipe(stdout);
+    let mut reports = Vec::new();
+    let read = stdout.read_to_end(&mut reports);
+    drop(stdout);
     let status = child.wait();
     let stderr = errors.and_then(|reader| {
         reader
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("Output reader stopped.")))
     });
-    helper_output(&program, status, reports, stderr)
+    Ok(helper_output(&program, status, reports, read, stderr))
 }
 
 fn helper_output(
     program: &str,
     status: io::Result<ExitStatus>,
-    stdout: io::Result<Vec<u8>>,
+    stdout: Vec<u8>,
+    read: io::Result<usize>,
     stderr: io::Result<Vec<u8>>,
-) -> Result<Output, String> {
-    let read_error = |e| format!("Could not read the result of {program}. Check the GPU. {e}");
-    Ok(Output {
-        status: status.map_err(|e| format!("Could not wait for {program}. Check the GPU. {e}"))?,
-        stdout: stdout.map_err(read_error)?,
-        stderr: stderr.map_err(read_error)?,
-    })
+) -> HelperOutput {
+    let status = status
+        .map_err(|e| format!("Could not wait for {program}. Check the GPU. {e}"))
+        .and_then(|status| {
+            read.as_ref()
+                .and(stderr.as_ref())
+                .map(|_| status)
+                .map_err(|e| format!("Could not read the result of {program}. Check the GPU. {e}"))
+        });
+    HelperOutput {
+        status,
+        stdout,
+        stderr: stderr.unwrap_or_default(),
+    }
 }
 
 fn read_pipe(mut pipe: impl Read) -> io::Result<Vec<u8>> {
@@ -747,7 +817,7 @@ pub fn apply(
     args: Vec<String>,
     auth: Option<AuthHelper>,
     cancel: ApplyCancel,
-) -> Result<Output, String> {
+) -> Result<HelperOutput, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = apply_command(&exe, auth, sudo2::running_as_root(), |name| {
         which::which(name).is_ok()
@@ -844,15 +914,33 @@ mod tests {
     use super::*;
     use crate::{Cli, Commands};
     use clap::Parser;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn early_escape_skips_launch_or_interrupts_the_just_started_child() {
+        let cancel = ApplyCancel::default();
+        cancel.interrupt().unwrap();
+        let err = run_helper(Command::new("missing-test-command"), cancel).unwrap_err();
+        assert_eq!(err, "Authorization cancelled.");
+
+        let cancel = ApplyCancel::default();
+        let mut child = Command::new("sleep").arg("3").spawn().unwrap();
+        cancel.interrupt().unwrap();
+        cancel.attach(&child);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGINT));
+    }
 
     #[test]
     fn errors_after_launch_identify_the_failed_stage() {
         let failed = || io::Error::other("test failure");
-        let error = helper_output("helper", Err(failed()), Ok(vec![]), Ok(vec![])).unwrap_err();
+        let error = helper_output("helper", Err(failed()), vec![], Ok(0), Ok(vec![]))
+            .status
+            .unwrap_err();
         assert!(error.starts_with("Could not wait for helper."));
-        let status = child_result(0, &[]).status;
-        for (out, err) in [(Err(failed()), Ok(vec![])), (Ok(vec![]), Err(failed()))] {
-            let error = helper_output("helper", Ok(status), out, err).unwrap_err();
+        for (out, err) in [(Err(failed()), Ok(vec![])), (Ok(0), Err(failed()))] {
+            let error = helper_output("helper", Ok(ExitStatus::from_raw(0)), vec![], out, err)
+                .status
+                .unwrap_err();
             assert!(error.starts_with("Could not read the result of helper."));
         }
     }
@@ -866,7 +954,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "printf report; printf denied >&2; exit 1"]);
         let output = run_helper(command, ApplyCancel::default()).unwrap();
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.unwrap().code(), Some(1));
         assert_eq!(output.stdout, b"report");
         assert_eq!(output.stderr, b"denied");
     }
@@ -944,7 +1032,7 @@ mod tests {
         sets
     }
 
-    fn child_result(code: i32, completed: &[ClockDomain]) -> Output {
+    fn child_result(code: i32, completed: &[ClockDomain]) -> HelperOutput {
         let reports = completed.iter().flat_map(|&domain| {
             let setting = Setting::Clock(domain);
             [WriteReport::Started(setting), WriteReport::Applied(setting)]
@@ -952,17 +1040,123 @@ mod tests {
         reported_result(code, reports)
     }
 
-    fn reported_result(code: i32, reports: impl IntoIterator<Item = WriteReport>) -> Output {
-        use std::os::unix::process::ExitStatusExt;
+    fn reported_result(code: i32, reports: impl IntoIterator<Item = WriteReport>) -> HelperOutput {
         let mut stdout = Vec::new();
         for report in reports {
             serde_json::to_writer(&mut stdout, &report).unwrap();
             stdout.push(b'\n');
         }
-        Output {
-            status: std::process::ExitStatus::from_raw(code << 8),
+        HelperOutput {
+            status: Ok(ExitStatus::from_raw(code << 8)),
             stdout,
             stderr: b"Failed to apply a later setting".to_vec(),
+        }
+    }
+
+    #[test]
+    fn stderr_reader_failure_keeps_acknowledgments_and_readback_for_revert_and_save() {
+        let mut cards = [live_card(0)];
+        let card = &mut cards[0];
+        card.edit(POWER, 220000);
+        card.edit(CORE, 80);
+        card.toggle_clock(ClockDomain::Core);
+        let power = Setting::Scalar(Scalar::PowerLimit);
+        let clock = Setting::Clock(ClockDomain::Core);
+        let reports = reported_result(
+            0,
+            [
+                WriteReport::Started(power),
+                WriteReport::Applied(power),
+                WriteReport::Started(clock),
+                WriteReport::Applied(clock),
+            ],
+        )
+        .stdout;
+        let output = helper_output(
+            "helper",
+            Ok(ExitStatus::from_raw(0)),
+            reports,
+            Ok(0),
+            Err(io::Error::other("stderr thread unavailable")),
+        );
+        let error = output.status.clone().unwrap_err();
+        let mut readback = [None; 8];
+        readback[CORE] = Some(75);
+        let submission = card.submission(None).0;
+        assert_eq!(
+            submission.finish(&mut cards, Ok(output), Some(readback)),
+            Err(error)
+        );
+        let card = &mut cards[0];
+        assert!(!card.unverified(POWER));
+        assert!(!card.unverified(CORE));
+        assert!(card.unconfirmed.is_empty());
+        card.revert();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("startup.json");
+        card.save(&path).unwrap();
+        let config: Config = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(config.sets[&0].power_limit, Some(220000));
+        assert_eq!(config.sets[&0].freq_offset, Some(75));
+        assert_eq!(config.sets[&0].max_clock, Some(2850));
+    }
+
+    #[test]
+    fn truncated_stdout_keeps_completed_reports_and_marks_only_unknown_requests() {
+        let mut cards = [live_card(0)];
+        let card = &mut cards[0];
+        card.edit(POWER, 220000);
+        card.toggle_clock(ClockDomain::Core);
+        card.toggle_clock(ClockDomain::Memory);
+        let mut reports = child_result(0, &[ClockDomain::Core]).stdout;
+        reports.extend_from_slice(b"{\"Started\":");
+        let output = helper_output(
+            "helper",
+            Ok(ExitStatus::from_raw(0)),
+            reports,
+            Err(io::Error::other("pipe failed")),
+            Ok(vec![]),
+        );
+        let error = output.status.clone().unwrap_err();
+        let submission = card.submission(None).0;
+        assert_eq!(submission.finish(&mut cards, Ok(output), None), Err(error));
+        let card = &mut cards[0];
+        assert_eq!(card.current[GPU_MIN + 1], Some(2850));
+        assert_eq!(card.unconfirmed, HashSet::from([ClockDomain::Memory]));
+        assert!(card.unverified(POWER));
+        assert!(!card.unverified(TEMP));
+        card.revert();
+        assert_eq!(card.change_count(), 0);
+        assert!(card.unverified(POWER));
+    }
+
+    #[test]
+    fn standalone_clear_reconciles_reports_before_returning_a_wait_error() {
+        let domain = ClockDomain::Core;
+        for confirmed in [false, true] {
+            let mut cards = [live_card(0)];
+            cards[0].current[domain.range()].copy_from_slice(&[Some(800), Some(2250)]);
+            cards[0].revert();
+            cards[0].edit(CORE, 25);
+            let reports = if confirmed {
+                child_result(0, &[domain]).stdout
+            } else {
+                vec![]
+            };
+            let output = helper_output(
+                "helper",
+                Err(io::Error::other("wait failed")),
+                reports,
+                Ok(0),
+                Ok(vec![]),
+            );
+            let error = output.status.clone().unwrap_err();
+            let submission = cards[0].submission(Some(domain)).0;
+            assert_eq!(submission.finish(&mut cards, Ok(output), None), Err(error));
+            assert_eq!(cards[0].unconfirmed.contains(&domain), !confirmed);
+            assert_eq!(cards[0].current[domain.range()], [None, None]);
+            assert_eq!(cards[0].draft[domain.range()], [None, None]);
+            assert_eq!(parsed(&cards[0]).freq_offset, Some(25));
         }
     }
 

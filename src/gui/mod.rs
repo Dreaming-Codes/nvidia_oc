@@ -362,6 +362,14 @@ impl Tuner {
             }
             return;
         }
+        let guard = match TerminalInterruptGuard::install() {
+            Ok(guard) => guard,
+            Err(e) => {
+                self.report(Err(format!("Could not prepare terminal cancellation. {e}")));
+                cx.notify();
+                return;
+            }
+        };
         let cancel = ApplyCancel::default();
         self.activity = Activity::Applying(cancel.clone());
         let auth = self.auth;
@@ -374,7 +382,6 @@ impl Tuner {
                 .background_spawn(async move { model::apply(args, auth, cancel) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.activity = Activity::Idle;
                 let readback = this
                     .nvml
                     .as_ref()
@@ -386,8 +393,10 @@ impl Tuner {
                     Some(_) => status.map(|_| "Clock lock cleared".into()),
                     None => status,
                 });
+                this.activity = Activity::Idle;
                 cx.notify();
             });
+            drop(guard);
         })
         .detach();
     }
