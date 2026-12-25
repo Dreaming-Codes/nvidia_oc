@@ -337,7 +337,8 @@ impl Tuner {
         let card = &mut self.cards[self.selected];
         let (submission, args) = card.submission(clear_only);
         if self.demo {
-            if clear_only.is_some() {
+            if let Some(domain) = clear_only {
+                card.confirm_clear(domain);
                 self.report(Ok("Lock cleared in demo mode".into()));
             } else {
                 card.current = card.draft;

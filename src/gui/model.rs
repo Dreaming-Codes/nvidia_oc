@@ -201,8 +201,8 @@ impl Card {
         }
         if !(lo..=hi).contains(&n) {
             return Err(format!(
-                "{} must be between {} and {}.",
-                LABELS[i],
+                "The app accepts {} from {} to {}.",
+                LABELS[i].to_lowercase(),
                 display(i, lo),
                 display(i, hi)
             ));
@@ -246,8 +246,9 @@ impl Card {
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let lock = fs::File::open(directory).map_err(|e| e.to_string())?;
-        lock.try_lock()
+        let parent = fs::File::open(directory).map_err(|e| e.to_string())?;
+        parent
+            .try_lock()
             .map_err(|e| format!("Cannot lock profile directory. Try saving again. {e}"))?;
         let original = read_profile(&path)?;
         let mut v = self.draft;
@@ -284,10 +285,16 @@ impl Card {
                 .apply(file.as_file())
                 .map_err(|e| format!("Cannot preserve profile permissions. {e}"))?;
         }
+        file.as_file()
+            .sync_all()
+            .map_err(|e| format!("Cannot sync profile. {e}"))?;
         if profile_destination(requested)? != path || read_profile(&path)? != original {
             return Err("The profile changed during save. Reload it and try again.".into());
         }
         file.persist(path).map_err(|e| e.error.to_string())?;
+        parent
+            .sync_all()
+            .map_err(|e| format!("Profile replaced, but directory sync failed. {e}"))?;
         Ok(if v == self.draft {
             SaveOutcome::Saved
         } else {
@@ -305,6 +312,14 @@ impl Card {
         }
     }
 
+    pub fn confirm_clear(&mut self, domain: ClockDomain) {
+        if self.draft[domain.range()] == self.current[domain.range()] {
+            self.draft[domain.range()].fill(None);
+        }
+        self.current[domain.range()].fill(None);
+        self.unconfirmed.remove(&domain);
+    }
+
     pub fn submission(&self, clear_only: Option<ClockDomain>) -> (Submission, Vec<String>) {
         let mut args = vec![
             "set".into(),
@@ -312,12 +327,14 @@ impl Card {
             self.index.to_string(),
             "--report-clocks".into(),
         ];
-        let mut submission = Submission {
+        let submission = Submission {
             index: self.index,
-            draft: self.draft,
+            change: match clear_only {
+                Some(domain) => Change::Clear(domain),
+                None => Change::Apply(self.draft),
+            },
         };
         if let Some(domain) = clear_only {
-            submission.draft = self.current;
             args.push(domain.reset_flag().into());
             return (submission, args);
         }
@@ -432,9 +449,14 @@ fn read_profile(path: &Path) -> Result<Option<(Vec<u8>, ProfileAccess)>, String>
     Ok(Some((data, access)))
 }
 
+enum Change {
+    Apply(Values),
+    Clear(ClockDomain),
+}
+
 pub struct Submission {
     pub index: u32,
-    pub draft: Values,
+    change: Change,
 }
 
 impl Submission {
@@ -451,6 +473,7 @@ impl Submission {
             .ok_or_else(|| format!("GPU {} is no longer available.", self.index))?;
         let success = output.status.success();
         let mut pending = HashSet::new();
+        let mut cleared = false;
         for line in output.stdout.split(|byte| *byte == b'\n') {
             match serde_json::from_slice::<ClockReport>(line) {
                 Ok(ClockReport::Started(domain)) => {
@@ -458,8 +481,17 @@ impl Submission {
                 }
                 Ok(ClockReport::Applied(domain)) => {
                     pending.remove(&domain);
-                    card.unconfirmed.remove(&domain);
-                    card.current[domain.range()].copy_from_slice(&self.draft[domain.range()]);
+                    match &self.change {
+                        Change::Clear(target) if *target == domain => {
+                            card.confirm_clear(domain);
+                            cleared = true;
+                        }
+                        Change::Clear(_) => (),
+                        Change::Apply(draft) => {
+                            card.unconfirmed.remove(&domain);
+                            card.current[domain.range()].copy_from_slice(&draft[domain.range()]);
+                        }
+                    }
                 }
                 Ok(ClockReport::Rejected(domain)) => {
                     pending.remove(&domain);
@@ -467,12 +499,17 @@ impl Submission {
                 Err(_) => (),
             }
         }
-        if success {
-            card.current = self.draft;
-        }
-        if let Some(readback) = readback {
-            for (known, measured) in card.current[..GPU_MIN].iter_mut().zip(readback) {
-                *known = measured.or(*known);
+        if let Change::Apply(draft) = self.change {
+            if success {
+                card.current = draft;
+            }
+            if let Some(readback) = readback {
+                for (known, measured) in card.current[..GPU_MIN].iter_mut().zip(readback) {
+                    *known = measured.or(*known);
+                }
+            }
+            if success && pending.is_empty() && card.draft == draft {
+                card.draft = card.current;
             }
         }
         if !pending.is_empty() {
@@ -483,8 +520,8 @@ impl Submission {
             return Err("Clock change unconfirmed. Check Clock locks before retrying.".into());
         }
         if success {
-            if card.draft == self.draft {
-                card.draft = card.current;
+            if matches!(self.change, Change::Clear(_)) && !cleared {
+                return Err("The driver did not confirm the clock reset.".into());
             }
             return Ok("Changes applied".into());
         }
@@ -659,14 +696,63 @@ mod tests {
     }
 
     #[test]
+    fn standalone_reset_releases_only_the_confirmed_range_and_preserves_edits() {
+        for domain in [ClockDomain::Core, ClockDomain::Memory] {
+            let mut card = demo_card(1);
+            card.current[GPU_MIN..].copy_from_slice(&[
+                Some(800),
+                Some(2250),
+                Some(2000),
+                Some(8500),
+            ]);
+            card.draft = card.current;
+            card.draft[CORE] = Some(125);
+            let mut expected = card.current;
+            expected[domain.range()].fill(None);
+            card.submission(Some(domain))
+                .0
+                .finish(
+                    std::slice::from_mut(&mut card),
+                    Ok(child_result(0, &[domain])),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(card.current, expected);
+            expected[CORE] = Some(125);
+            assert_eq!(card.draft, expected);
+        }
+    }
+
+    #[test]
+    fn standalone_reset_preserves_a_pending_replacement_and_respects_rejection() {
+        let mut cards = [demo_card(0)];
+        cards[0].current[GPU_MIN..MEM_MIN].copy_from_slice(&[Some(800), Some(2250)]);
+        cards[0].draft[GPU_MIN..MEM_MIN].copy_from_slice(&[Some(900), Some(2250)]);
+        let domain = ClockDomain::Core;
+        let mut rejected = child_result(1, &[]);
+        serde_json::to_writer(&mut rejected.stdout, &ClockReport::Rejected(domain)).unwrap();
+        assert!(cards[0]
+            .submission(Some(domain))
+            .0
+            .finish(&mut cards, Ok(rejected), None)
+            .is_err());
+        assert_eq!(cards[0].current[domain.range()], [Some(800), Some(2250)]);
+        assert_eq!(cards[0].draft[domain.range()], [Some(900), Some(2250)]);
+        let reset = cards[0].submission(Some(domain)).0;
+        cards[0].draft[GPU_MIN + 1] = Some(2100);
+        assert!(reset
+            .finish(&mut cards, Ok(child_result(1, &[domain])), None)
+            .is_err());
+        assert_eq!(cards[0].current[domain.range()], [None, None]);
+        assert_eq!(cards[0].draft[domain.range()], [Some(900), Some(2100)]);
+    }
+
+    #[test]
     fn completion_uses_submitted_gpu_and_snapshot() {
         let mut cards = [demo_card(0), demo_card(1)];
         cards[0].draft[MEMORY] = Some(350);
         cards[1].draft[GPU_MIN..=GPU_MIN + 1].copy_from_slice(&[Some(800), Some(2200)]);
-        let submission = Submission {
-            index: cards[1].index,
-            draft: cards[1].draft,
-        };
+        let submission = cards[1].submission(None).0;
         let mut readback = cards[1].current;
         readback[POWER] = Some(180000);
         cards[1].draft[GPU_MIN] = Some(900);
@@ -692,16 +778,14 @@ mod tests {
         let mut readback = card.current;
         readback[CORE] = None;
         readback[TEMP] = Some(78);
-        Submission {
-            index: 0,
-            draft: card.draft,
-        }
-        .finish(
-            std::slice::from_mut(&mut card),
-            Ok(child_result(0, &[])),
-            Some(readback),
-        )
-        .unwrap();
+        card.submission(None)
+            .0
+            .finish(
+                std::slice::from_mut(&mut card),
+                Ok(child_result(0, &[])),
+                Some(readback),
+            )
+            .unwrap();
         assert_eq!(card.current[CORE], Some(75));
         assert_eq!(card.current[TEMP], Some(78));
         assert_eq!(card.draft, card.current);
@@ -721,11 +805,7 @@ mod tests {
         let mut readback = card.current;
         readback[CORE] = Some(75);
         readback[MEMORY] = None;
-        let result = Submission {
-            index: 0,
-            draft: card.draft,
-        }
-        .finish(
+        let result = card.submission(None).0.finish(
             std::slice::from_mut(&mut card),
             Ok(child_result(1, &[])),
             Some(readback),
@@ -815,10 +895,7 @@ mod tests {
     fn failed_memory_lock_leaves_successful_core_lock_releasable() {
         let mut cards = [demo_card(0)];
         cards[0].draft[GPU_MIN..].copy_from_slice(&[Some(900), Some(2200), Some(2000), Some(8500)]);
-        let submission = Submission {
-            index: 0,
-            draft: cards[0].draft,
-        };
+        let submission = cards[0].submission(None).0;
         let result = child_result(1, &[ClockDomain::Core]);
         let readback = cards[0].current;
         assert!(submission
@@ -850,10 +927,7 @@ mod tests {
             Some(8500),
         ]);
         cards[0].draft[TEMP] = Some(76);
-        let submission = Submission {
-            index: 0,
-            draft: cards[0].draft,
-        };
+        let submission = cards[0].submission(None).0;
         let result = child_result(1, &[ClockDomain::Core, ClockDomain::Memory]);
         assert!(submission.finish(&mut cards, Ok(result), None).is_err());
         assert_eq!(cards[0].current, demo_card(0).current);
